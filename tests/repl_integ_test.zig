@@ -118,19 +118,37 @@ test "display writes numbers and strings without adding a newline" {
 
 extern "c" fn openpty(master: *c_int, slave: *c_int, name: ?[*]u8, term: ?*const anyopaque, size: ?*const anyopaque) c_int;
 
+fn monotonic_ms() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
+}
+
 fn read_pty_until(fd: c_int, marker: []const u8, buffer: []u8) ![]const u8 {
     var used: usize = 0;
-    for (0..20) |_| {
+    const deadline_ms = monotonic_ms() + 20_000;
+    while (true) {
+        const remaining_ms = deadline_ms - monotonic_ms();
+        if (remaining_ms <= 0) return error.PromptTimeout;
         var pollfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (std.c.poll(&pollfd, 1, 1000) < 0) return error.PollFailed;
-        if (pollfd[0].revents == 0) continue;
+        const ready = std.c.poll(&pollfd, 1, @intCast(@min(remaining_ms, 1000)));
+        if (ready < 0) {
+            const errno: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+            if (errno == .INTR) continue;
+            return error.PollFailed;
+        }
+        if (ready == 0) continue;
         if (used == buffer.len) return error.OutputTooLong;
         const n = std.c.read(fd, buffer[used..].ptr, buffer.len - used);
-        if (n <= 0) return error.ReadFailed;
+        if (n < 0) {
+            const errno: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+            if (errno == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) return error.ReadFailed;
         used += @intCast(n);
         if (std.mem.indexOf(u8, buffer[0..used], marker) != null) return buffer[0..used];
     }
-    return error.PromptTimeout;
 }
 
 test "interactive display remains visible before the next prompt" {
