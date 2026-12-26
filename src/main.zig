@@ -270,15 +270,24 @@ fn matchingNames(allocator: std.mem.Allocator, interp: *elz.Interpreter, prefix:
     var names = std.ArrayListUnmanaged([]const u8).empty;
     errdefer names.deinit(allocator);
 
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(allocator);
+
     for (elz.special_form_names) |name| {
-        if (std.mem.startsWith(u8, name, prefix)) try names.append(allocator, name);
+        if (std.mem.startsWith(u8, name, prefix) and !(try seen.getOrPut(allocator, name)).found_existing) {
+            try names.append(allocator, name);
+        }
     }
-    var it = interp.root_env.bindings.keyIterator();
-    while (it.next()) |key| {
-        const name = key.*;
-        if (!std.mem.startsWith(u8, name, prefix)) continue;
-        if (isHygieneAlias(name)) continue;
-        try names.append(allocator, name);
+    var cur_env: ?*const elz.core.Environment = interp.root_env;
+    while (cur_env) |env| : (cur_env = env.outer) {
+        var it = env.bindings.keyIterator();
+        while (it.next()) |key| {
+            const name = key.*;
+            if (!std.mem.startsWith(u8, name, prefix)) continue;
+            if (isHygieneAlias(name)) continue;
+            if ((try seen.getOrPut(allocator, name)).found_existing) continue;
+            try names.append(allocator, name);
+        }
     }
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {

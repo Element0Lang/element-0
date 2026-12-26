@@ -52,7 +52,7 @@ pub fn expandMacro(interp: *interpreter.Interpreter, m: *core.Macro, rest: Value
     }
     call_form = try cons(allocator, lambda_form, call_form);
 
-    return interp.evalForm(&call_form, fuel);
+    return interp.evalFormInEnv(&call_form, m.env, fuel);
 }
 
 // ---------------------------------------------------------------------------
@@ -833,7 +833,11 @@ pub fn expandSyntaxRules(
             for (introduced.items) |name| {
                 const fresh = fresh_hygiene_name(interp, allocator, name) catch return ElzError.OutOfMemory;
                 try rename_map.put(allocator, name, fresh);
-                interp.compiler.hygiene_aliases.put(interp.allocator, fresh, .{ .base = name, .def_scope_id = sr.def_scope_id }) catch return ElzError.OutOfMemory;
+                interp.compiler.hygiene_aliases.put(interp.allocator, fresh, .{
+                    .base = name,
+                    .def_scope_id = sr.def_scope_id,
+                    .def_env = sr.env,
+                }) catch return ElzError.OutOfMemory;
             }
 
             const renamed_template = try rename_template(allocator, rule.template, &rename_map);

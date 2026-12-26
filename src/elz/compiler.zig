@@ -132,7 +132,10 @@ pub const Compiler = struct {
     ) !Compiler {
         const proto = try allocator.create(FuncProto);
         proto.* = FuncProto.init(allocator, name);
-        if (enclosing) |enc| proto.source_file = enc.current_file;
+        if (enclosing) |enc| {
+            proto.source_file = enc.current_file;
+            proto.env = enc.proto.env;
+        }
         interp.compiler.id_counter += 1;
         return .{
             .allocator = allocator,
@@ -295,8 +298,17 @@ pub const Compiler = struct {
     fn tryExpandMacro(self: *Compiler, head: Value, args: Value, env: *core.Environment, fuel: *u64) !?Value {
         if (head != .symbol) return null;
         const looked_up = env.lookup(head.symbol) orelse blk: {
-            // A macro name renamed by hygiene refers to the macro itself.
+            // A macro name renamed by hygiene may refer to a helper macro in its
+            // defining library environment, or to a macro in the caller's scope.
             var name = head.symbol;
+            while (self.aliasOf(name)) |alias| {
+                if (alias.def_env) |def_env| {
+                    if (def_env.lookup(alias.base)) |v| break :blk v;
+                }
+                name = alias.base;
+                if (env.lookup(name)) |v| break :blk v;
+            }
+            name = head.symbol;
             while (macros_mod.hygieneBase(name)) |base| {
                 name = base;
                 if (env.lookup(name)) |v| break :blk v;
@@ -866,7 +878,7 @@ pub const Compiler = struct {
             return Value{ .syntax_rules = sr };
         }
         var f: u64 = 1_000_000;
-        return self.interp.evalForm(&expr, &f);
+        return self.interp.evalFormInEnv(&expr, env, &f);
     }
 
     // -----------------------------------------------------------------------
@@ -1921,7 +1933,6 @@ pub const Compiler = struct {
     // -----------------------------------------------------------------------
 
     fn compileImport(self: *Compiler, args: Value, env: *core.Environment) ElzError!void {
-        _ = env;
         if (args == .nil or args != .pair) return ElzError.WrongArgumentCount;
         // (import "path") — load the module file at compile time and cache the
         // result; the expression's value is the module object.
@@ -1932,10 +1943,10 @@ pub const Compiler = struct {
             return;
         }
         // R7RS form: (import (lib name) ...) — bind each registered library's
-        // exports into the global environment at compile time.
+        // exports into the current environment at compile time.
         var cur = args;
         while (cur == .pair) : (cur = cur.pair.cdr) {
-            try self.importLibrarySpec(cur.pair.car);
+            try self.importLibrarySpec(cur.pair.car, env);
         }
         _ = try self.emitOp(.load_unspecified);
     }
@@ -1960,7 +1971,7 @@ pub const Compiler = struct {
         return aw.toOwnedSlice() catch return ElzError.OutOfMemory;
     }
 
-    fn importLibrarySpec(self: *Compiler, spec: Value) ElzError!void {
+    fn importLibrarySpec(self: *Compiler, spec: Value, target_env: *core.Environment) ElzError!void {
         if (spec == .string) {
             _ = try self.interp.importModule(spec);
             return;
@@ -1970,7 +1981,7 @@ pub const Compiler = struct {
         if (self.interp.compiler.library_registry.get(key)) |module| {
             var it = module.exports.iterator();
             while (it.next()) |entry| {
-                try self.interp.root_env.set(entry.key_ptr.*, entry.value_ptr.*);
+                try target_env.set(entry.key_ptr.*, entry.value_ptr.*);
             }
             return;
         }
@@ -1982,14 +1993,14 @@ pub const Compiler = struct {
         return self.interp.fail(ElzError.SymbolNotFound, "import: library ({s}) not found", .{key});
     }
 
-    /// Compiles (define-library (name ...) clause ...). The body is evaluated
-    /// at compile time in the global environment (matching how file modules
-    /// load); only the declared exports become the library's bindings, made
-    /// visible by (import (name ...)).
+    /// Compiles (define-library (name ...) clause ...). The body runs in its
+    /// own isolated environment backed by the built-in environment; only the
+    /// declared exports are made visible by (import (name ...)).
     fn compileDefineLibrary(self: *Compiler, args: Value, env: *core.Environment, fuel: *u64) ElzError!void {
-        _ = fuel;
+        _ = env;
         if (args != .pair or args.pair.car != .pair) return ElzError.InvalidArgument;
         const key = try self.libraryKey(args.pair.car);
+        const lib_env = try core.Environment.init(self.allocator, self.interp.compiler.base_env orelse self.interp.root_env);
 
         var export_names: std.ArrayListUnmanaged([]const u8) = .empty;
         defer export_names.deinit(self.allocator);
@@ -2010,7 +2021,7 @@ pub const Compiler = struct {
             } else if (std.mem.eql(u8, kind, "import")) {
                 var i = clause.pair.cdr;
                 while (i == .pair) : (i = i.pair.cdr) {
-                    try self.importLibrarySpec(i.pair.car);
+                    try self.importLibrarySpec(i.pair.car, lib_env);
                 }
             } else if (std.mem.eql(u8, kind, "begin")) {
                 var b = clause.pair.cdr;
@@ -2040,23 +2051,34 @@ pub const Compiler = struct {
             }
         }
 
-        // Evaluate the body at compile time, then snapshot the exports.
+        // Evaluate the body at compile time in the isolated library environment,
+        // then snapshot the declared exports.
         if (body_forms.items.len > 0) {
-            var local_fuel: u64 = std.math.maxInt(u64);
-            const proto = try Compiler.compileTopLevel(self.allocator, self.interp, body_forms.items, env, &local_fuel);
+            const proto = try Compiler.compileTopLevel(self.allocator, self.interp, body_forms.items, lib_env, fuel);
             var machine = try @import("vm.zig").VM.init(self.interp);
             defer machine.deinit();
-            _ = try machine.runProto(proto, &local_fuel);
+            _ = try machine.runProto(proto, fuel);
         }
 
         const module = self.allocator.create(core.Module) catch return ElzError.OutOfMemory;
         module.* = .{ .exports = std.StringHashMap(Value).init(self.allocator) };
         for (export_names.items) |name| {
-            const value = self.interp.root_env.get(name) catch {
+            const exported_value: Value = if (lib_env.bindings.getEntry(name)) |entry| blk: {
+                switch (entry.value_ptr.*) {
+                    .cell, .syntax_rules, .macro => break :blk entry.value_ptr.*,
+                    else => {
+                        const cell = self.allocator.create(core.Cell) catch return ElzError.OutOfMemory;
+                        cell.* = .{ .content = entry.value_ptr.* };
+                        const cell_val = Value{ .cell = cell };
+                        entry.value_ptr.* = cell_val;
+                        break :blk cell_val;
+                    },
+                }
+            } else lib_env.get(name) catch {
                 return self.interp.fail(ElzError.SymbolNotFound, "define-library: exported name '{s}' is not defined", .{name});
             };
             const owned = self.allocator.dupe(u8, name) catch return ElzError.OutOfMemory;
-            module.exports.put(owned, value) catch return ElzError.OutOfMemory;
+            module.exports.put(owned, exported_value) catch return ElzError.OutOfMemory;
         }
         self.interp.compiler.library_registry.put(self.interp.allocator, key, module) catch return ElzError.OutOfMemory;
         _ = try self.emitOp(.load_unspecified);
@@ -2106,6 +2128,7 @@ pub const Compiler = struct {
         defer interp.gc_state.paused -= 1;
         var c = try Compiler.init(allocator, interp, "<top>", null);
         defer c.deinit();
+        c.proto.env = env;
 
         // Record the names this unit defines before compiling it, so that a
         // macro template referring to one is not treated as an introduced

@@ -89,6 +89,7 @@ pub const CpsState = struct {
 pub const HygieneAlias = struct {
     base: []const u8,
     def_scope_id: u64,
+    def_env: ?*core.Environment = null,
 };
 
 /// One call frame of a recorded backtrace.
@@ -172,6 +173,9 @@ pub const CompilerState = struct {
     module_cache: std.StringHashMapUnmanaged(*core.Module) = .empty,
     /// Source locations of parsed forms, keyed by pair pointer.
     source_locations: parser.FormLocations = .empty,
+    /// Built-in and standard library environment, used as the outer scope for
+    /// `root_env` and for isolated library environments.
+    base_env: ?*core.Environment = null,
 };
 
 /// State owned by the VM and the primitives that run on it.
@@ -331,16 +335,17 @@ pub const Interpreter = struct {
             .gc_state = state,
         };
 
-        const root_env = try allocator.create(core.Environment);
-        root_env.* = .{
+        const base_env = try allocator.create(core.Environment);
+        base_env.* = .{
             .bindings = std.StringHashMap(core.Value).init(allocator),
             .outer = null,
             .allocator = allocator,
         };
-        try root_env.bindings.ensureTotalCapacity(8);
-        self.root_env = root_env;
+        try base_env.bindings.ensureTotalCapacity(8);
+        self.compiler.base_env = base_env;
+        self.root_env = base_env;
 
-        try root_env.set("nil", core.Value.nil);
+        try base_env.set("nil", core.Value.nil);
 
         if (flags.enable_math) {
             try env_setup.populate_math(&self);
@@ -387,6 +392,8 @@ pub const Interpreter = struct {
                 _ = try machine.runProto(proto, null);
             }
         }
+
+        self.root_env = try core.Environment.init(allocator, base_env);
 
         return self;
     }
@@ -520,14 +527,22 @@ pub const Interpreter = struct {
     /// Useful when the caller controls parsing (e.g., the REPL) and needs per-form
     /// error handling without going through `evalString`.
     pub fn evalForm(self: *Interpreter, form: *const core.Value, fuel: *u64) core.ElzError!core.Value {
+        return self.evalFormInEnv(form, self.root_env, fuel);
+    }
+
+    /// Compiles and executes a single pre-parsed Elz form in `env`.
+    pub fn evalFormInEnv(self: *Interpreter, form: *const core.Value, env: *core.Environment, fuel: *u64) core.ElzError!core.Value {
         var form_root: gc.Root = .{};
         self.protect(&form_root, form);
         defer form_root.deinit();
+        var env_root: gc.Root = .{};
+        self.protect(&env_root, &env);
+        defer env_root.deinit();
         self.gc_state.checkpoint(self);
         self.beginEval();
         defer self.endEval();
         const forms = [_]core.Value{form.*};
-        const proto = try compiler.Compiler.compileTopLevel(self.allocator, self, &forms, self.root_env, fuel);
+        const proto = try compiler.Compiler.compileTopLevel(self.allocator, self, &forms, env, fuel);
         // Protos are GC-allocated and may be referenced by closures stored in the environment.
         // Do NOT call proto.deinit() — the GC collects sub-protos when closures are released.
 

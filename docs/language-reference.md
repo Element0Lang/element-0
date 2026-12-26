@@ -277,10 +277,11 @@ runs their `before` thunks (with `after` running again on exit).
 ```
 
 `(import (name ...))` binds a registered library's exports. Names beginning
-with `scheme` or `elz` resolve to the built-in global environment. The
-library body is evaluated in the global environment, matching how file
-modules load; only the declared exports are bound by `import`, but internal
-definitions are not hidden from the global namespace.
+with `scheme` or `elz` resolve to the built-in global environment. Each
+library body runs in its own isolated environment backed by the built-in
+environment. Private definitions and library imports do not leak into the
+global namespace, and user top-level definitions are not visible inside a
+library unless imported.
 
 Elz's original module system is also available. `(import "path.elz")` is an
 expression returning a module object whose exports are read with
@@ -341,9 +342,6 @@ suite exercises.
 * A local variable that no closure captures reverts to its captured value
   when a continuation is re-entered, since the stack is copied. Variables
   that a closure captures, and globals, keep their latest values.
-* `define-library` evaluates its body in the global environment; private
-  definitions leak into the global namespace even though `import` binds
-  only the declared exports.
 * `string-ci=?` and the other case-insensitive comparisons compare full case
   foldings, but `char-upcase` and friends use the simple one-to-one
   mappings, as the report specifies. No locale-specific or final-sigma

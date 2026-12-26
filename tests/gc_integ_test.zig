@@ -196,3 +196,26 @@ test "interpreter teardown closes file ports" {
     alive = false;
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
 }
+
+test "isolated define-library survives per-instruction GC" {
+    var interp = try elz.Interpreter.init(.{});
+    defer interp.deinit();
+    interp.gc_state.collect_every_instruction = true;
+    const result = try eval(
+        &interp,
+        "(define-library (gc-test counter) " ++
+            "  (export count next! bump-macro) " ++
+            "  (import (scheme base)) " ++
+            "  (begin " ++
+            "    (define count 0) " ++
+            "    (define (step! d) (set! count (+ count d)) count) " ++
+            "    (define (next!) (step! 1)) " ++
+            "    (define-syntax bump-macro (syntax-rules () ((_ n) (step! n)))))) " ++
+            "(import (gc-test counter)) " ++
+            "(let* ((a (next!)) (b (bump-macro 4))) (list a b count))",
+    );
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    try elz.write(result, &out.writer);
+    try testing.expectEqualStrings("(1 5 5)", out.written());
+}

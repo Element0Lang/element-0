@@ -119,6 +119,8 @@ pub const FuncProto = struct {
     lines: std.ArrayList(u32),
     /// Source file this function was compiled from, "" when unknown.
     source_file: []const u8,
+    /// Global environment this prototype executes against, or null for `interp.root_env`.
+    env: ?*core.Environment = null,
     /// Allocator used for all dynamic storage above.
     allocator: std.mem.Allocator,
 
@@ -134,6 +136,7 @@ pub const FuncProto = struct {
             .sub_protos = .empty,
             .lines = .empty,
             .source_file = "",
+            .env = null,
             .allocator = allocator,
         };
     }

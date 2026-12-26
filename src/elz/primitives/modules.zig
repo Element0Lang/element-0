@@ -30,7 +30,10 @@ pub fn module_ref(interp: *interpreter.Interpreter, _: *core.Environment, args: 
     const name = symbol_val.symbol;
 
     if (module.exports.get(name)) |value| {
-        return value;
+        return switch (value) {
+            .cell => |c| c.content,
+            else => value,
+        };
     } else {
         return interp.fail(ElzError.SymbolNotFound, "Module does not export symbol '{s}'.", .{name});
     }

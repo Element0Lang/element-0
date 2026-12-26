@@ -165,6 +165,20 @@ pub const Environment = struct {
         }
         return ElzError.SymbolNotFound;
     }
+
+    /// Updates an existing binding in this environment only (without walking `outer`).
+    /// Returns true when the binding existed and was updated.
+    pub fn updateLocal(self: *Environment, name: []const u8, value: Value) ElzError!bool {
+        if (self.bindings.getEntry(name)) |entry| {
+            const owned = try own_value_slices(value, self.allocator);
+            switch (entry.value_ptr.*) {
+                .cell => |c| c.content = owned,
+                else => entry.value_ptr.* = owned,
+            }
+            return true;
+        }
+        return false;
+    }
 };
 
 /// A heap-allocated upvalue cell shared between a closure and the stack frame that owns the local.

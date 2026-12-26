@@ -626,38 +626,83 @@ pub const VM = struct {
                 .load_global => {
                     const name_val = proto.constants.items[instr.bx];
                     if (name_val != .symbol) return ElzError.InvalidArgument;
-                    const val = self.interp.root_env.lookup(name_val.symbol) orelse blk: {
-                        // A hygiene-renamed identifier that never got a binding
-                        // of its own is a free reference to the original name,
-                        // possibly through several levels of renaming.
+                    const env = proto.env orelse self.interp.root_env;
+                    const val = env.lookup(name_val.symbol) orelse blk: {
+                        // A hygiene-renamed identifier may resolve in the macro's
+                        // defining library environment, or fall back to its base
+                        // name in the current environment.
                         var name = name_val.symbol;
+                        while (self.interp.compiler.hygiene_aliases.get(name)) |alias| {
+                            if (alias.def_env) |def_env| {
+                                if (def_env.lookup(alias.base)) |v| break :blk v;
+                            }
+                            name = alias.base;
+                            if (env.lookup(name)) |v| break :blk v;
+                        }
+                        name = name_val.symbol;
                         while (@import("macros.zig").hygieneBase(name)) |base| {
                             name = base;
-                            if (self.interp.root_env.lookup(name)) |v| break :blk v;
+                            if (env.lookup(name)) |v| break :blk v;
                         }
-                        break :blk self.interp.root_env.get(name_val.symbol) catch
-                            return self.interp.fail(ElzError.SymbolNotFound, "Symbol '{s}' not found.", .{name_val.symbol});
+                        return self.interp.fail(ElzError.SymbolNotFound, "Symbol '{s}' not found.", .{name_val.symbol});
                     };
                     try self.push(val);
                 },
                 .store_global => {
                     const name_val = proto.constants.items[instr.bx];
                     if (name_val != .symbol) return ElzError.InvalidArgument;
-                    // `set!` requires an existing binding: `update` reports
-                    // SymbolNotFound rather than quietly creating a global.
-                    var name = name_val.symbol;
-                    while (!self.interp.root_env.contains(name)) {
-                        name = @import("macros.zig").hygieneBase(name) orelse break;
+                    const env = proto.env orelse self.interp.root_env;
+                    const val = self.peek(0);
+                    // `set!` requires an existing binding. Inside a library,
+                    // inherited built-in bindings cannot be mutated.
+                    var updated = try env.updateLocal(name_val.symbol, val);
+                    var target = name_val.symbol;
+                    if (!updated) {
+                        var name = name_val.symbol;
+                        while (self.interp.compiler.hygiene_aliases.get(name)) |alias| {
+                            if (alias.def_env) |def_env| {
+                                if (try def_env.updateLocal(alias.base, val)) {
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            name = alias.base;
+                            target = name;
+                            if (try env.updateLocal(name, val)) {
+                                updated = true;
+                                break;
+                            }
+                        }
                     }
-                    if (!self.interp.root_env.contains(name)) name = name_val.symbol;
-                    self.interp.root_env.update(name, self.peek(0)) catch
-                        return self.interp.fail(ElzError.SymbolNotFound, "Cannot set! unbound symbol '{s}'.", .{name});
+                    if (!updated) {
+                        var name = name_val.symbol;
+                        while (@import("macros.zig").hygieneBase(name)) |base| {
+                            name = base;
+                            target = name;
+                            if (try env.updateLocal(name, val)) {
+                                updated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!updated) {
+                        if (env.contains(target)) {
+                            if (env == self.interp.root_env) {
+                                try env.set(target, val);
+                            } else {
+                                return self.interp.fail(ElzError.InvalidArgument, "Cannot set! imported binding '{s}'.", .{target});
+                            }
+                        } else {
+                            return self.interp.fail(ElzError.SymbolNotFound, "Cannot set! unbound symbol '{s}'.", .{name_val.symbol});
+                        }
+                    }
                 },
                 .define_global => {
                     const name_val = proto.constants.items[instr.bx];
                     if (name_val != .symbol) return ElzError.InvalidArgument;
+                    const env = proto.env orelse self.interp.root_env;
                     const val = self.pop();
-                    try self.interp.root_env.set(name_val.symbol, val);
+                    try env.set(name_val.symbol, val);
                     try self.push(.unspecified);
                 },
 
