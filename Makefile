@@ -24,6 +24,8 @@ ELZ_EXAMPLE   ?= all
 BENCH         ?= all
 BENCH_ITERS   ?= 3
 BENCH_BUILD_TYPE ?= ReleaseFast
+BENCH_OUT     ?= zig-out/bench-results.json
+BENCH_BASELINE ?=
 
 SHELL         := /usr/bin/env bash
 .SHELLFLAGS   := -eu -o pipefail -c
@@ -32,7 +34,7 @@ SHELL         := /usr/bin/env bash
 # Targets
 ################################################################################
 
-.PHONY: all help build rebuild run run-elz bench test test-elz test-conformance test-prop test-integ test-all release clean lint format docs serve-docs shell install-deps setup-hooks test-hooks
+.PHONY: all help build rebuild run run-elz bench bench-report test test-elz test-conformance test-prop test-integ test-all release clean lint format docs serve-docs shell install-deps setup-hooks test-hooks
 .DEFAULT_GOAL := help
 
 help: ## Show the help messages for all targets
@@ -94,6 +96,10 @@ bench: ## Run the Element 0 benchmarks (like 'make bench BENCH=bench-tak BENCH_I
 	else \
 	   ./zig-out/bin/elz-repl --bench $(BENCH_ITERS) --file benches/$(BENCH).elz; \
 	fi
+
+bench-report: ## Run benchmarks and write a JSON report (optional BENCH_OUT, BENCH_BASELINE)
+	@$(ZIG) build -Doptimize=$(BENCH_BUILD_TYPE) -j$(JOBS)
+	@python3 tools/run_benches.py --iters $(BENCH_ITERS) --output $(BENCH_OUT) $(if $(BENCH_BASELINE),--compare $(BENCH_BASELINE),)
 
 build-wasm: ## Build the library and examples for wasm32-wasi into zig-out/wasm
 	@echo "Building for wasm32-wasi..."

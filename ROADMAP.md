@@ -205,7 +205,9 @@ the capture point.
 * [x] Documentation: a language reference covering the lexical syntax, special forms,
   standard procedures, extensions, and deviations. The embedding API is covered
   by the embedding guide and the generated API documentation.
-* [ ] Performance: a benchmark suite tracked over time (see `benches/`).
+* [x] Performance: a benchmark suite tracked over time (`benches/`,
+  `tools/run_benches.py`, `--bench-json`, and CI history on the `bench-data`
+  branch in `.github/workflows/benches.yml`).
 * [x] WebAssembly: the library and examples build for `wasm32-wasi`, with an
   interpreter-owned precise collector and heap teardown.
 * [x] A precise garbage collector in Zig with a bounded heap on native and WASI
