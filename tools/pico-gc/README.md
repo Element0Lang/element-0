@@ -32,7 +32,7 @@ The original flash image was restored and verified after the test, and the USB c
 
 ### Build
 
-Set `PLAYGROUND` to the existing microcontroller playground checkout and set `ZIG` to the Zig 0.17.0 executable.
+Set `PLAYGROUND` to the existing microcontroller playground checkout and set `ZIG` to the Zig 0.17.1 executable.
 Run these commands from the Element 0 root.
 They write build output to `zig-out/pico-gc` and do not change the playground.
 
@@ -43,8 +43,8 @@ nix develop "$PLAYGROUND" --command cmake -G Ninja \
 nix develop "$PLAYGROUND" --command cmake --build zig-out/pico-gc -j4
 ```
 
-The UF2 is built for `pico2_w` and the Cortex-M33 cores. Zig uses the soft-float
-calling convention to match the SDK.
+The UF2 is built for `pico2_w` and the Cortex-M33 cores.
+Zig uses the soft-float calling convention to match the SDK.
 A 16-KiB stack is reserved at the top of the main SRAM because Zig's safety diagnostics do not fit in a 4-KiB scratch bank.
 
 ### Flash and Run

@@ -29,10 +29,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Zig 0.17.0
+      - name: Install Zig 0.17.1
         run: |
-          curl -sSfL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz | tar -xJ
-          echo "$PWD/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
+          curl -sSfL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz | tar -xJ
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
 
       - name: Build elz-repl
         run: zig build -Doptimize=ReleaseFast

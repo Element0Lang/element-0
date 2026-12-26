@@ -6,8 +6,8 @@ the Pico SDK's C startup and USB console code.
 
 ### Build
 
-Set `PLAYGROUND` to your Pico SDK checkout and `ZIG` to Zig 0.17.0. Run these
-commands from the Element 0 root.
+Set `PLAYGROUND` to your Pico SDK checkout and `ZIG` to Zig 0.17.1.
+Run these commands from the Element 0 root.
 
 ```bash
 nix develop "$PLAYGROUND" --command cmake -G Ninja \

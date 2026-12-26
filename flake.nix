@@ -14,14 +14,13 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
       forAllSystems = f:
         nixpkgs.lib.genAttrs systems (system:
           let
             pkgs = import nixpkgs { inherit system; };
-            zig = zig-overlay.packages.${system}."0.17.0";
+            zig = zig-overlay.packages.${system}."0.17.1";
           in
           f pkgs zig
         );
