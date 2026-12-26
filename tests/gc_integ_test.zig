@@ -85,6 +85,20 @@ test "delimited continuation winders survive collection inside thunks" {
     try testing.expectEqual(@as(i64, 8), result.pair.cdr.pair.cdr.pair.car.exact_integer);
 }
 
+test "big rationals survive per-instruction collection" {
+    var interp = try elz.Interpreter.init(.{ .heap_limit_bytes = 4 * 1024 * 1024 });
+    defer interp.deinit();
+    interp.gc_state.collect_every_instruction = true;
+    const result = try eval(
+        &interp,
+        "(let* ((d (expt 2 80)) (r (/ (+ d 1) d))) " ++
+            "  (list (= (numerator r) (+ d 1)) (= (denominator r) d) (= (inexact r) 1.0)))",
+    );
+    try testing.expect(result.pair.car.boolean);
+    try testing.expect(result.pair.cdr.pair.car.boolean);
+    try testing.expect(result.pair.cdr.pair.cdr.pair.car.boolean);
+}
+
 test "allocation stress stays within a fixed heap and OOM preserves roots" {
     var interp = try elz.Interpreter.init(.{ .heap_limit_bytes = 4 * 1024 * 1024 });
     defer interp.deinit();

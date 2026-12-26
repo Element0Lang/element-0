@@ -622,14 +622,16 @@ pub fn parseInteger(text: []const u8, radix: u8, allocator: std.mem.Allocator) E
 
 /// Converts a decimal literal to an exact rational, for the `#e` prefix.
 fn exactFromDecimal(text: []const u8, allocator: std.mem.Allocator) ElzError!Value {
+    const bigint = @import("bigint.zig");
     var i: usize = 0;
     var negative = false;
     if (i < text.len and (text[i] == '+' or text[i] == '-')) {
         negative = text[i] == '-';
         i += 1;
     }
-    var mantissa: i128 = 0;
-    var scale: i32 = 0; // value = mantissa * 10^scale
+    var digits = std.ArrayListUnmanaged(u8).empty;
+    defer digits.deinit(allocator);
+    var scale: i64 = 0; // value = mantissa * 10^scale
     var seen_dot = false;
     while (i < text.len and text[i] != 'e' and text[i] != 'E') : (i += 1) {
         const c = text[i];
@@ -637,43 +639,42 @@ fn exactFromDecimal(text: []const u8, allocator: std.mem.Allocator) ElzError!Val
             seen_dot = true;
             continue;
         }
-        mantissa = std.math.mul(i128, mantissa, 10) catch return ElzError.Overflow;
-        mantissa += c - '0';
+        digits.append(allocator, c) catch return ElzError.OutOfMemory;
         if (seen_dot) scale -= 1;
     }
     if (i < text.len) {
-        const exp = std.fmt.parseInt(i32, text[i + 1 ..], 10) catch return ElzError.Overflow;
-        scale += exp;
+        const exp = std.fmt.parseInt(i64, text[i + 1 ..], 10) catch return ElzError.Overflow;
+        scale = std.math.add(i64, scale, exp) catch return ElzError.Overflow;
     }
-    if (negative) mantissa = -mantissa;
-    var num: i128 = mantissa;
-    var den: i128 = 1;
-    var k = scale;
-    while (k > 0) : (k -= 1) num = std.math.mul(i128, num, 10) catch return ElzError.Overflow;
-    while (k < 0) : (k += 1) den = std.math.mul(i128, den, 10) catch return ElzError.Overflow;
-    // Reduce before narrowing to i64.
-    const g = gcd128(if (num < 0) -num else num, den);
-    if (g > 1) {
-        num = @divExact(num, g);
-        den = @divExact(den, g);
-    }
-    if (den == 1 and (num > std.math.maxInt(i64) or num < std.math.minInt(i64))) {
-        var m = std.math.big.int.Managed.initSet(allocator, num) catch return ElzError.OutOfMemory;
-        return @import("bigint.zig").toValue(allocator, &m);
-    }
-    if (num > std.math.maxInt(i64) or num < std.math.minInt(i64) or den > std.math.maxInt(i64)) return ElzError.Overflow;
-    return core.normalizeRational(@intCast(num), @intCast(den), allocator);
-}
+    if (digits.items.len == 0) return Value{ .exact_integer = 0 };
+    if (scale > 100_000 or scale < -100_000) return ElzError.Overflow;
 
-fn gcd128(a: i128, b: i128) i128 {
-    var x = a;
-    var y = b;
-    while (y != 0) {
-        const t = y;
-        y = @rem(x, y);
-        x = t;
+    var num = bigint.Managed.init(allocator) catch return ElzError.OutOfMemory;
+    defer num.deinit();
+    num.setString(10, digits.items) catch return ElzError.InvalidArgument;
+    if (num.eqlZero()) return Value{ .exact_integer = 0 };
+    if (negative) num.negate();
+
+    var den = bigint.Managed.initSet(allocator, 1) catch return ElzError.OutOfMemory;
+    defer den.deinit();
+
+    if (scale != 0) {
+        var ten = bigint.Managed.initSet(allocator, 10) catch return ElzError.OutOfMemory;
+        defer ten.deinit();
+        var factor = bigint.Managed.init(allocator) catch return ElzError.OutOfMemory;
+        defer factor.deinit();
+        const pow_exp: u32 = @intCast(if (scale < 0) -scale else scale);
+        factor.pow(&ten, pow_exp) catch return ElzError.OutOfMemory;
+        if (scale > 0) {
+            var prod = bigint.Managed.init(allocator) catch return ElzError.OutOfMemory;
+            defer prod.deinit();
+            prod.mul(&num, &factor) catch return ElzError.OutOfMemory;
+            num.swap(&prod);
+        } else {
+            den.swap(&factor);
+        }
     }
-    return x;
+    return bigint.normalizeRationalManaged(allocator, &num, &den);
 }
 
 /// Parses `token` as a number with the Scheme prefixes `#e`, `#i`, `#x`,
@@ -720,18 +721,14 @@ pub fn parseNumber(token: []const u8, allocator: std.mem.Allocator) ElzError!?Va
 
     // Rational p/q.
     if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-        const numer = parseIntegerStrict(rest[0..slash], r) orelse return if (has_prefix) ElzError.InvalidArgument else null;
-        const denom = parseIntegerStrict(rest[slash + 1 ..], r) orelse return if (has_prefix) ElzError.InvalidArgument else null;
+        if (slash + 1 >= rest.len) return if (has_prefix) ElzError.InvalidArgument else null;
         if (rest[slash + 1] == '+' or rest[slash + 1] == '-') return if (has_prefix) ElzError.InvalidArgument else null;
-        if (denom == 0) return ElzError.DivisionByZero;
-        const rational_val = try core.normalizeRational(numer, denom, allocator);
+        const numer = (try parseInteger(rest[0..slash], r, allocator)) orelse return if (has_prefix) ElzError.InvalidArgument else null;
+        const denom = (try parseInteger(rest[slash + 1 ..], r, allocator)) orelse return if (has_prefix) ElzError.InvalidArgument else null;
+        if (@import("bigint.zig").isZero(denom)) return ElzError.DivisionByZero;
+        const rational_val = try core.normalizeRationalBig(numer, denom, allocator);
         if (force_exact == false) {
-            const f = switch (rational_val) {
-                .exact_integer => |n| @as(f64, @floatFromInt(n)),
-                .rational => |rv| rv.toFloat(),
-                else => unreachable,
-            };
-            return Value{ .number = f };
+            return Value{ .number = rational_val.asFloat().? };
         }
         return rational_val;
     }

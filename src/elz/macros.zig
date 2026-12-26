@@ -179,7 +179,8 @@ fn match_pattern(
         },
         .rational => |r| {
             if (input != .rational) return false;
-            return r.numerator == input.rational.numerator and r.denominator == input.rational.denominator;
+            const bigint = @import("bigint.zig");
+            return bigint.order(r.numerator, input.rational.numerator) == .eq and bigint.order(r.denominator, input.rational.denominator) == .eq;
         },
         .vector => |pv| {
             // Match element-wise through the list matcher so an ellipsis inside

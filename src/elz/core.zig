@@ -325,12 +325,13 @@ pub const SyntaxRulesMacro = struct {
 pub const PrimitiveFn = *const fn (interp: *interpreter.Interpreter, env: *Environment, args: ValueList, fuel: *u64) ElzError!Value;
 
 /// An exact rational number stored in canonical form (GCD-reduced, positive denominator).
+/// Both components are exact integers (`.exact_integer` or `.bigint`).
 pub const Rational = struct {
-    numerator: i64,
-    denominator: i64,
+    numerator: Value,
+    denominator: Value,
 
     pub fn toFloat(self: Rational) f64 {
-        return @as(f64, @floatFromInt(self.numerator)) / @as(f64, @floatFromInt(self.denominator));
+        return @import("bigint.zig").ratioToF64(self.numerator, self.denominator);
     }
 };
 
@@ -340,19 +341,25 @@ pub const Rational = struct {
 /// if d == 0.
 pub fn normalizeRational(n: i64, d: i64, allocator: std.mem.Allocator) ElzError!Value {
     if (d == 0) return ElzError.DivisionByZero;
+    const bigint = @import("bigint.zig");
     const g: i128 = @intCast(std.math.gcd(@abs(n), @abs(d)));
     const sign: i128 = if (d < 0) -1 else 1;
     const num_128 = sign * @divExact(@as(i128, n), g);
     const den_128 = sign * @divExact(@as(i128, d), g);
-    if (den_128 == 1) {
-        if (std.math.cast(i64, num_128)) |num| return Value{ .exact_integer = num };
-        return @import("bigint.zig").fromI128(allocator, num_128);
-    }
-    const num = std.math.cast(i64, num_128) orelse return ElzError.Overflow;
-    const den = std.math.cast(i64, den_128) orelse return ElzError.Overflow;
+    const num_val = try bigint.fromI128(allocator, num_128);
+    if (den_128 == 1) return num_val;
+    const den_val = try bigint.fromI128(allocator, den_128);
     const r = allocator.create(Rational) catch return ElzError.OutOfMemory;
-    r.* = .{ .numerator = num, .denominator = den };
+    r.* = .{ .numerator = num_val, .denominator = den_val };
     return Value{ .rational = r };
+}
+
+/// Normalizes a rational from exact integer `Value`s (`.exact_integer` or `.bigint`).
+pub fn normalizeRationalBig(n: Value, d: Value, allocator: std.mem.Allocator) ElzError!Value {
+    if (n == .exact_integer and d == .exact_integer) {
+        return normalizeRational(n.exact_integer, d.exact_integer, allocator);
+    }
+    return @import("bigint.zig").normalizeRational(allocator, n, d);
 }
 
 /// An arbitrary-precision exact integer. Only values that do not fit in an
@@ -870,7 +877,7 @@ pub const Value = union(enum) {
             .number => |n| n,
             .exact_integer => |n| @floatFromInt(n),
             .bigint => |b| @import("bigint.zig").toF64(b),
-            .rational => |r| @as(f64, @floatFromInt(r.numerator)) / @as(f64, @floatFromInt(r.denominator)),
+            .rational => |r| r.toFloat(),
             else => null,
         };
     }

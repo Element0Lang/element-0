@@ -335,9 +335,6 @@ The vendored Chibi Scheme conformance suite passes all 977 checks; run it
 with `make test-conformance`. The remaining deviations are outside what the
 suite exercises.
 
-* Exact integers have arbitrary size, but rationals use 64-bit components.
-  A rational whose numerator or denominator would not fit, or a rational
-  combined with an integer that does not fit, raises `Overflow`.
 * A continuation does not survive the return of the native callback it was
   captured in, and `shift` does not capture across a native primitive such as
   `map`, as described above.
@@ -352,6 +349,3 @@ suite exercises.
   mappings, as the report specifies. No locale-specific or final-sigma
   handling is applied.
 * Mutating a quoted literal is allowed rather than an error.
-* `exact-integer-sqrt`, `exact`, and `inexact` are complete, but
-  `rationalize` and `numerator` on inexact numbers work within the 64-bit
-  rational range only.

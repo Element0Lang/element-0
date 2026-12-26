@@ -74,7 +74,7 @@ fn serializeInner(value: Value, w: *std.Io.Writer, path: *PathSet, depth: usize)
             defer std.heap.page_allocator.free(text);
             try w.writeAll(text);
         },
-        .rational => |r| try w.print("{d}", .{@as(f64, @floatFromInt(r.numerator)) / @as(f64, @floatFromInt(r.denominator))}),
+        .rational => |r| try w.print("{d}", .{r.toFloat()}),
         .complex => return error.OutOfMemory,
         .string => |ms| try writeJsonString(ms.bytes, w),
         .boolean => |b| try w.writeAll(if (b) "true" else "false"),

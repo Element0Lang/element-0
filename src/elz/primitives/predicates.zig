@@ -137,7 +137,10 @@ pub fn is_eqv_internal(a: Value, b: Value) bool {
             else => false,
         },
         .rational => |av| switch (b) {
-            .rational => |bv| av.numerator == bv.numerator and av.denominator == bv.denominator,
+            .rational => |bv| blk: {
+                const bigint = @import("../bigint.zig");
+                break :blk bigint.order(av.numerator, bv.numerator) == .eq and bigint.order(av.denominator, bv.denominator) == .eq;
+            },
             else => false,
         },
         .complex => |av| switch (b) {

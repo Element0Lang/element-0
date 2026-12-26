@@ -17,6 +17,19 @@ fn writeCharRaw(c: u32, writer: anytype) !void {
     try writer.writeAll(buf[0..len]);
 }
 
+/// Writes an exact integer (`.exact_integer` or `.bigint`) in decimal.
+fn writeExactInt(v: Value, writer: anytype) !void {
+    switch (v) {
+        .exact_integer => |n| try writer.print("{d}", .{n}),
+        .bigint => |b| {
+            const text = @import("bigint.zig").toString(std.heap.page_allocator, b, 10) catch return error.WriteFailed;
+            defer std.heap.page_allocator.free(text);
+            try writer.writeAll(text);
+        },
+        else => unreachable,
+    }
+}
+
 /// Writes an inexact real in its R7RS external representation. An inexact
 /// value always carries a decimal point or an exponent, so `1.0` never prints
 /// as `1` (which would read back as an exact integer), and the infinities and
@@ -126,7 +139,11 @@ fn writeWithDepth(value: Value, writer: anytype, depth: usize, mode: Mode) !void
             defer std.heap.page_allocator.free(text);
             try writer.writeAll(text);
         },
-        .rational => |r| try writer.print("{d}/{d}", .{ r.numerator, r.denominator }),
+        .rational => |r| {
+            try writeExactInt(r.numerator, writer);
+            try writer.writeByte('/');
+            try writeExactInt(r.denominator, writer);
+        },
         .complex => |c| {
             try writeFloat(c.real, writer);
             // The imaginary part always carries an explicit sign.
