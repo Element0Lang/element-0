@@ -13,7 +13,7 @@ defer interp.deinit();
 
 `Interpreter.init` takes a `SandboxFlags` value (see [Sandboxing](#sandboxing)), sets up the garbage collector, builds the global environment with every enabled primitive, and loads the standard library. Creating an interpreter is not free (the standard library is compiled on every `init`), so keep one per script context rather than one per evaluation.
 
-Each interpreter owns a precise, non-moving garbage collector on native and WASI targets.
+Each interpreter owns a precise, non-moving garbage collector on native, WASI, and freestanding targets.
 `Interpreter.deinit` closes owned file ports and releases its heap.
 Collection also closes file ports that are no longer reachable. Borrowed standard
 streams stay open. Close file ports explicitly when you need prompt cleanup. The default heap limit is 64 MiB, including
@@ -162,7 +162,7 @@ Scripts run on the calling thread, and an `Interpreter` is not thread-safe. Use 
 
 ## Error Handling
 
-Every evaluation entry point returns `elz.ElzError!Value`. The error tag classifies the failure (`SymbolNotFound`, `InvalidArgument`, `WrongArgumentCount`, `DivisionByZero`, `UserError` for `raise` and `error`, `StackOverflow`, `ExecutionBudgetExceeded`, `TimeLimitExceeded`, and so on). The detail lives in `interp.last_error`, an `ErrorState` with these fields:
+Every evaluation entry point returns `elz.ElzError!Value`. The error tag classifies the failure (`SymbolNotFound`, `InvalidArgument`, `WrongArgumentCount`, `DivisionByZero`, `UserError` for `raise` and `error`, `StackOverflow`, `ExecutionBudgetExceeded`, `TimeLimitExceeded`, and so on). The detail is in `interp.last_error`, an `ErrorState` with these fields:
 
 - `message`: a human-readable message, when the failing operation supplied one.
 - `file` and `line`: the location of the failing form, when the source was read with location tracking (`parser.readAllTracked`, which `evalString` uses).

@@ -1,7 +1,7 @@
 # Garbage Collection
 
 `src/elz/managed_heap.zig` implements the precise, non-moving collector used by
-Element 0 on native and WASI targets. `src/elz/gc.zig` describes the interpreter's
+Element 0 on native, WASI, and freestanding targets. `src/elz/gc.zig` describes the interpreter's
 typed references and roots. Neither module depends on Boehm.
 
 Each interpreter owns a fixed heap, with a default limit of 64 MiB. Collection
