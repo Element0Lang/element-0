@@ -394,6 +394,7 @@ pub const Complex = struct {
 /// A mutable fixed-size array of bytes.
 pub const Bytevector = struct {
     items: []u8,
+    immutable: bool = false,
 };
 
 /// A record type descriptor created by define-record-type. Type identity is
@@ -423,12 +424,14 @@ pub const Pair = struct {
     car: Value,
     /// The second element of the pair (the "contents of the decrement register").
     cdr: Value,
+    immutable: bool = false,
 };
 
 /// Represents a vector (mutable fixed-size array) in Element 0.
 pub const Vector = struct {
     /// The elements of the vector.
     items: []Value,
+    immutable: bool = false,
 };
 
 /// Represents a hash map (key-value store) in Element 0.
@@ -786,7 +789,40 @@ pub const Port = struct {
 /// in-place edit changes the encoded length.
 pub const MString = struct {
     bytes: []u8,
+    immutable: bool = false,
 };
+
+/// Recursively marks literal pairs, strings, vectors, and bytevectors as
+/// immutable. Iterates along pair spines and stops at already marked nodes,
+/// so cyclic and long quoted lists are safe.
+pub fn markImmutable(val: Value) void {
+    var cur = val;
+    while (true) {
+        switch (cur) {
+            .pair => |p| {
+                if (p.immutable) return;
+                p.immutable = true;
+                markImmutable(p.car);
+                cur = p.cdr;
+            },
+            .string => |s| {
+                s.immutable = true;
+                return;
+            },
+            .vector => |v| {
+                if (v.immutable) return;
+                v.immutable = true;
+                for (v.items) |item| markImmutable(item);
+                return;
+            },
+            .bytevector => |bv| {
+                bv.immutable = true;
+                return;
+            },
+            else => return,
+        }
+    }
+}
 
 /// Wraps `bytes` (already owned by `allocator`) as a string value.
 pub fn makeString(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Value {

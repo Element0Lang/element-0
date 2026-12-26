@@ -89,6 +89,7 @@ pub fn vector_set(interp: *interpreter.Interpreter, _: *core.Environment, args: 
     if (vec_val != .vector) return interp.fail(ElzError.InvalidArgument, "vector-set!: expected a vector, got {s}", .{core.typeName(vec_val)});
     const index = try toIndex(args.items[1]);
     const vec = vec_val.vector;
+    if (vec.immutable) return interp.failWith(ElzError.InvalidArgument, "vector-set!: cannot mutate an immutable vector");
     if (index >= vec.items.len) return interp.fail(ElzError.InvalidArgument, "vector-set!: index {d} is out of range for a vector of length {d}", .{ index, vec.items.len });
 
     vec.items[index] = obj;
@@ -164,6 +165,7 @@ pub fn vector_fill_bang(interp: *interpreter.Interpreter, _: *core.Environment, 
     if (vec_val != .vector) return interp.fail(ElzError.InvalidArgument, "vector-fill!: expected a vector, got {s}", .{core.typeName(vec_val)});
     const fill = args.items[1];
     const vec = vec_val.vector;
+    if (vec.immutable) return interp.failWith(ElzError.InvalidArgument, "vector-fill!: cannot mutate an immutable vector");
     const r = try rangeArgs(args.items, 2, vec.items.len);
     for (vec.items[r.start..r.end]) |*slot| {
         slot.* = fill;

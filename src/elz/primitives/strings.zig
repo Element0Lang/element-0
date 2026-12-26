@@ -746,6 +746,7 @@ pub fn string_set_bang(interp: *interpreter.Interpreter, env: *core.Environment,
     if (args.items[0] != .string) return interp.fail(ElzError.InvalidArgument, "string-set!: expected a string, got {s}", .{core.typeName(args.items[0])});
     if (args.items[2] != .character) return interp.fail(ElzError.InvalidArgument, "string-set!: expected a character, got {s}", .{core.typeName(args.items[2])});
     const str = args.items[0].string;
+    if (str.immutable) return interp.failWith(ElzError.InvalidArgument, "string-set!: cannot mutate an immutable string");
     const s = str.bytes;
     const idx = try toIndex(args.items[1]);
     if (args.items[2].character > 0x10FFFF) return ElzError.InvalidArgument;
@@ -788,6 +789,7 @@ pub fn string_fill_bang(interp: *interpreter.Interpreter, env: *core.Environment
     if (args.items[0] != .string) return interp.fail(ElzError.InvalidArgument, "string-fill!: expected a string, got {s}", .{core.typeName(args.items[0])});
     if (args.items[1] != .character) return interp.fail(ElzError.InvalidArgument, "string-fill!: expected a character, got {s}", .{core.typeName(args.items[1])});
     const str = args.items[0].string;
+    if (str.immutable) return interp.failWith(ElzError.InvalidArgument, "string-fill!: cannot mutate an immutable string");
     const s = str.bytes;
     if (args.items[1].character > 0x10FFFF) return ElzError.InvalidArgument;
     const cp: u21 = @intCast(args.items[1].character);
@@ -797,6 +799,7 @@ pub fn string_fill_bang(interp: *interpreter.Interpreter, env: *core.Environment
     const start = @intFromPtr(slice.ptr) - @intFromPtr(s.ptr);
     const end = start + slice.len;
     const count = std.unicode.utf8CountCodepoints(slice) catch return ElzError.InvalidArgument;
+    if (count == 0) return Value.unspecified;
     // Rebuild: prefix, `count` copies of the fill character, suffix.
     const new_len = start + count * char_len + (s.len - end);
     const rebuilt = env.allocator.alloc(u8, new_len) catch return ElzError.OutOfMemory;

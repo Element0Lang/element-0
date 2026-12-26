@@ -1363,6 +1363,99 @@
 (test-case "max of exact arguments stays exact"
   (eqv? (max 3 4) 4))
 
+;; --- Immutable literals ---
+(test-case "set-car! rejects a quoted pair"
+  (let ((p '(1 2 3)))
+    (and (try (begin (set-car! p 9) #f) (catch e #t))
+         (equal? p '(1 2 3)))))
+(test-case "set-cdr! rejects a quoted pair"
+  (let ((p '(1 2 3)))
+    (and (try (begin (set-cdr! p '()) #f) (catch e #t))
+         (equal? p '(1 2 3)))))
+(test-case "list-set! rejects a quoted list"
+  (let ((l '(1 2 3)))
+    (and (try (begin (list-set! l 1 9) #f) (catch e #t))
+         (equal? l '(1 2 3)))))
+(test-case "set-car! rejects a nested quoted pair"
+  (let ((l '(1 (2 3))))
+    (try (begin (set-car! (cadr l) 9) #f) (catch e #t))))
+
+(test-case "string-set! rejects a string literal"
+  (let ((s "abc"))
+    (and (try (begin (string-set! s 0 #\z) #f) (catch e #t))
+         (string=? s "abc"))))
+(test-case "string-fill! rejects a string literal"
+  (try (begin (string-fill! "abc" #\z) #f) (catch e #t)))
+(test-case "string-copy! rejects a string literal"
+  (try (begin (string-copy! "abc" 0 "x") #f) (catch e #t)))
+(test-case "string-copy! rejects zero-length copy into a string literal"
+  (try (begin (string-copy! "abc" 0 "") #f) (catch e #t)))
+(test-case "string-set! rejects a quoted string"
+  (try (begin (string-set! (car '("abc")) 0 #\z) #f) (catch e #t)))
+(test-case "string-set! rejects a string literal inside quasiquote"
+  (try (begin (string-set! (car `("abc" ,1)) 0 #\z) #f) (catch e #t)))
+
+(test-case "vector-set! rejects a vector literal"
+  (let ((v #(1 2 3)))
+    (and (try (begin (vector-set! v 0 9) #f) (catch e #t))
+         (equal? v #(1 2 3)))))
+(test-case "vector-fill! rejects a vector literal"
+  (try (begin (vector-fill! #(1 2 3) 9) #f) (catch e #t)))
+(test-case "vector-copy! rejects a vector literal"
+  (try (begin (vector-copy! #(1 2 3) 0 #(9)) #f) (catch e #t)))
+(test-case "vector-copy! rejects zero-length copy into a vector literal"
+  (try (begin (vector-copy! #(1 2 3) 0 #()) #f) (catch e #t)))
+(test-case "vector-set! rejects a quoted vector"
+  (try (begin (vector-set! '#(1 2 3) 0 9) #f) (catch e #t)))
+(test-case "vector-set! rejects a nested quoted vector"
+  (try (begin (vector-set! (cadr '(1 #(2 3))) 0 9) #f) (catch e #t)))
+
+(test-case "bytevector-u8-set! rejects a bytevector literal"
+  (let ((bv #u8(1 2 3)))
+    (and (try (begin (bytevector-u8-set! bv 0 9) #f) (catch e #t))
+         (equal? bv #u8(1 2 3)))))
+(test-case "bytevector-copy! rejects a bytevector literal"
+  (try (begin (bytevector-copy! #u8(1 2 3) 0 #u8(9)) #f) (catch e #t)))
+(test-case "bytevector-copy! rejects zero-length copy into a bytevector literal"
+  (try (begin (bytevector-copy! #u8(1 2 3) 0 #u8()) #f) (catch e #t)))
+(test-case "bytevector-u8-set! rejects a quoted bytevector"
+  (try (begin (bytevector-u8-set! '#u8(1 2 3) 0 9) #f) (catch e #t)))
+
+(test-case "cyclic quoted pair is immutable"
+  (let ((c '#0=(1 . #0#)))
+    (try (begin (set-car! c 2) #f) (catch e #t))))
+(test-case "cyclic quoted vector is immutable"
+  (let ((c '#0=#(#0#)))
+    (try (begin (vector-set! c 0 1) #f) (catch e #t))))
+
+(test-case "copies of literals are mutable"
+  (let ((l (list-copy '(1 2)))
+        (s (string-copy "ab"))
+        (v (vector-copy #(1 2)))
+        (bv (bytevector-copy #u8(1 2))))
+    (set-car! l 9)
+    (string-set! s 0 #\z)
+    (vector-set! v 0 9)
+    (bytevector-u8-set! bv 0 9)
+    (and (equal? l '(9 2))
+         (string=? s "zb")
+         (equal? v #(9 2))
+         (equal? bv #u8(9 2)))))
+
+(test-case "datums returned by read are mutable"
+  (let ((l (read (open-input-string "(1 2)")))
+        (s (read (open-input-string "\"ab\"")))
+        (v (read (open-input-string "#(1 2)")))
+        (bv (read (open-input-string "#u8(1 2)"))))
+    (set-car! l 9)
+    (string-set! s 0 #\z)
+    (vector-set! v 0 9)
+    (bytevector-u8-set! bv 0 9)
+    (and (equal? l '(9 2))
+         (string=? s "zb")
+         (equal? v #(9 2))
+         (equal? bv #u8(9 2)))))
+
 ;; --- sqrt and expt on exact arguments ---
 (test-case "sqrt of a negative number is imaginary"
   (= (sqrt -4) (make-rectangular 0 2)))

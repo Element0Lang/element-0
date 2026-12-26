@@ -354,6 +354,7 @@ pub const Compiler = struct {
             .boolean => |b| _ = try self.emitOp(if (b) .load_true else .load_false),
             .unspecified => _ = try self.emitOp(.load_unspecified),
             .number, .exact_integer, .rational, .complex, .string, .character => {
+                if (expr == .string) core.markImmutable(expr);
                 const ci = try self.addConst(expr);
                 _ = try self.emitBx(.load_const, ci);
             },
@@ -367,10 +368,12 @@ pub const Compiler = struct {
             },
             // Vectors and other literals as constants
             .vector => {
+                core.markImmutable(expr);
                 const ci = try self.addConst(expr);
                 _ = try self.emitBx(.load_const, ci);
             },
             else => {
+                core.markImmutable(expr);
                 const ci = try self.addConst(expr);
                 _ = try self.emitBx(.load_const, ci);
             },
@@ -587,6 +590,7 @@ pub const Compiler = struct {
     fn compileQuote(self: *Compiler, args: Value) ElzError!void {
         if (args.pair.cdr != .nil) return self.badForm("quote");
         const val = args.pair.car;
+        core.markImmutable(val);
         const ci = try self.addConst(val);
         _ = try self.emitBx(.load_const, ci);
     }
@@ -658,6 +662,7 @@ pub const Compiler = struct {
                 _ = try self.emitOp(.list_to_vector);
             },
             else => {
+                core.markImmutable(expr);
                 const ci = try self.addConst(expr);
                 _ = try self.emitBx(.load_const, ci);
             },

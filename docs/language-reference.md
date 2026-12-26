@@ -34,6 +34,10 @@ Element 0 reads the full R7RS-small lexical syntax.
 * Symbols with unusual characters are written between pipes, as in
   `|two words|`, with the same escapes as strings.
 * `#(1 2 3)` is a vector literal and `#u8(1 2 3)` is a bytevector literal.
+* Quoted pairs, strings, vectors, and bytevectors, as well as self-evaluating
+  string, vector, and bytevector literals, are immutable. Mutating one raises
+  an error. Datums returned by `read` and objects created by constructors
+  remain mutable.
 * `'x`, `` `x ``, `,x`, and `,@x` abbreviate `quote`, `quasiquote`,
   `unquote`, and `unquote-splicing`.
 * Datum labels `#n=` and `#n#` write and read shared and cyclic structure.
@@ -346,4 +350,3 @@ suite exercises.
   foldings, but `char-upcase` and friends use the simple one-to-one
   mappings, as the report specifies. No locale-specific or final-sigma
   handling is applied.
-* Mutating a quoted literal is allowed rather than an error.

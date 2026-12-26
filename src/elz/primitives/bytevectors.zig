@@ -75,9 +75,10 @@ pub fn bytevector_u8_ref(_: *interpreter.Interpreter, _: *core.Environment, args
 }
 
 /// Syntax: (bytevector-u8-set! bv k byte)
-pub fn bytevector_u8_set_bang(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn bytevector_u8_set_bang(interp: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 3) return ElzError.WrongArgumentCount;
     if (args.items[0] != .bytevector or args.items[1] != .exact_integer) return ElzError.InvalidArgument;
+    if (args.items[0].bytevector.immutable) return interp.failWith(ElzError.InvalidArgument, "bytevector-u8-set!: cannot mutate an immutable bytevector");
     const items = args.items[0].bytevector.items;
     const k = args.items[1].exact_integer;
     if (k < 0 or k >= @as(i64, @intCast(items.len))) return ElzError.InvalidArgument;
@@ -96,9 +97,10 @@ pub fn bytevector_copy(interp: *interpreter.Interpreter, env: *core.Environment,
 }
 
 /// Syntax: (bytevector-copy! to at from [start [end]])
-pub fn bytevector_copy_bang(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn bytevector_copy_bang(interp: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len < 3) return ElzError.WrongArgumentCount;
     if (args.items[0] != .bytevector or args.items[1] != .exact_integer or args.items[2] != .bytevector) return ElzError.InvalidArgument;
+    if (args.items[0].bytevector.immutable) return interp.failWith(ElzError.InvalidArgument, "bytevector-copy!: cannot mutate an immutable bytevector");
     const to = args.items[0].bytevector.items;
     if (args.items[1].exact_integer < 0) return ElzError.InvalidArgument;
     const at = std.math.cast(usize, args.items[1].exact_integer) orelse return ElzError.InvalidArgument;
