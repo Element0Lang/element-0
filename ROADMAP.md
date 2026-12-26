@@ -218,4 +218,6 @@ the capture point.
     * [x] Typed object tracing and root registration throughout the interpreter
     * [x] Automatic collection at VM boundaries and explicit native roots
     * [x] Boehm removal
-    * [ ] Full MCU interpreter support
+    * [x] Full MCU interpreter support (`Interpreter.initInBuffer`, `elz.Host`
+      callbacks, scaled GC thresholds, `make build-mcu`, and
+      `tools/pico-interp`)

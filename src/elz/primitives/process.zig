@@ -14,31 +14,35 @@ pub fn exit(interp: *interpreter.Interpreter, _: *core.Environment, args: core.V
     if (args.items.len > 1) {
         return ElzError.WrongArgumentCount;
     }
-    if (args.items.len == 0) std.process.exit(0);
-    const code = args.items[0];
-    if (code == .boolean) std.process.exit(if (code.boolean) 0 else 1);
-    if (!code.isNumeric()) {
-        return ElzError.InvalidArgument;
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "exit: unavailable on freestanding targets");
+    } else {
+        if (args.items.len == 0) std.process.exit(0);
+        const code = args.items[0];
+        if (code == .boolean) std.process.exit(if (code.boolean) 0 else 1);
+        if (!code.isNumeric()) {
+            return ElzError.InvalidArgument;
+        }
+
+        const num = code.asFloat() orelse return ElzError.InvalidArgument;
+
+        // Check for NaN or Infinity
+        if (std.math.isNan(num) or std.math.isInf(num)) {
+            return interp.failWith(ElzError.InvalidArgument, "Exit code must be a finite number.");
+        }
+
+        // Check range [0, 255]
+        if (num < 0 or num > 255) {
+            return interp.failWith(ElzError.InvalidArgument, "Exit code must be in the range [0, 255].");
+        }
+
+        // Check for fractional part
+        if (@floor(num) != num) {
+            return interp.failWith(ElzError.InvalidArgument, "Exit code must be an integer.");
+        }
+
+        std.process.exit(@intFromFloat(num));
     }
-
-    const num = code.asFloat() orelse return ElzError.InvalidArgument;
-
-    // Check for NaN or Infinity
-    if (std.math.isNan(num) or std.math.isInf(num)) {
-        return interp.failWith(ElzError.InvalidArgument, "Exit code must be a finite number.");
-    }
-
-    // Check range [0, 255]
-    if (num < 0 or num > 255) {
-        return interp.failWith(ElzError.InvalidArgument, "Exit code must be in the range [0, 255].");
-    }
-
-    // Check for fractional part
-    if (@floor(num) != num) {
-        return interp.failWith(ElzError.InvalidArgument, "Exit code must be an integer.");
-    }
-
-    std.process.exit(@intFromFloat(num));
 }
 
 test "exit rejects negative code" {

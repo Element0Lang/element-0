@@ -54,8 +54,10 @@ pub const VM = struct {
 
     pub fn init(interp: *@import("interpreter.zig").Interpreter) !VM {
         const alloc = interp.allocator;
-        const stack = try alloc.alloc(Value, INITIAL_STACK_SIZE);
-        const frames = try alloc.alloc(CallFrame, INITIAL_FRAMES_SIZE);
+        const stack_cap = @max(@as(usize, 16), @min(STACK_SIZE, interp.flags.initial_vm_stack));
+        const frames_cap = @max(@as(usize, 8), @min(FRAMES_SIZE, interp.flags.initial_vm_frames));
+        const stack = try alloc.alloc(Value, stack_cap);
+        const frames = try alloc.alloc(CallFrame, frames_cap);
         return .{
             .interp = interp,
             .stack = stack,
@@ -986,7 +988,8 @@ fn acquireVm(interp: *@import("interpreter.zig").Interpreter) ElzError!*VM {
 
 fn releaseVm(interp: *@import("interpreter.zig").Interpreter, machine: *VM) void {
     machine.reset();
-    if (interp.runtime.vm_pool.items.len >= VM_POOL_LIMIT) {
+    const limit: usize = if (interp.gc_state.heap.memory.len <= 512 * 1024) 1 else VM_POOL_LIMIT;
+    if (interp.runtime.vm_pool.items.len >= limit) {
         machine.deinit();
         interp.allocator.destroy(machine);
         return;

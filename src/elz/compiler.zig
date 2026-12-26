@@ -1654,9 +1654,12 @@ pub const Compiler = struct {
                 return self.interp.fail(ElzError.InvalidArgument, "include: '{s}' includes itself", .{filename_val.string.bytes});
             }
             defer self.interp.endLoading(filename_val.string.bytes);
-            const source = std.Io.Dir.cwd().readFileAlloc(self.interp.io, filename_val.string.bytes, self.allocator, .limited(1 * 1024 * 1024)) catch {
-                return self.interp.fail(ElzError.FileNotFound, "include: cannot read '{s}'", .{filename_val.string.bytes});
-            };
+            const source = if (comptime @import("builtin").os.tag == .freestanding)
+                return self.interp.failWith(ElzError.PermissionDenied, "include: filesystem access is unavailable on freestanding targets")
+            else
+                std.Io.Dir.cwd().readFileAlloc(self.interp.io, filename_val.string.bytes, self.allocator, .limited(1 * 1024 * 1024)) catch {
+                    return self.interp.fail(ElzError.FileNotFound, "include: cannot read '{s}'", .{filename_val.string.bytes});
+                };
             var forms = @import("parser.zig").readAll(source, self.allocator) catch |e| return e;
             defer forms.deinit(self.allocator);
             const is_last_file = cur.pair.cdr == .nil;
@@ -2022,7 +2025,10 @@ pub const Compiler = struct {
                 var f = clause.pair.cdr;
                 while (f == .pair) : (f = f.pair.cdr) {
                     if (f.pair.car != .string) return ElzError.InvalidArgument;
-                    const source = std.Io.Dir.cwd().readFileAlloc(self.interp.io, f.pair.car.string.bytes, self.allocator, .limited(1 * 1024 * 1024)) catch return ElzError.FileNotFound;
+                    const source = if (comptime @import("builtin").os.tag == .freestanding)
+                        return self.interp.failWith(ElzError.PermissionDenied, "define-library: filesystem access is unavailable on freestanding targets")
+                    else
+                        std.Io.Dir.cwd().readFileAlloc(self.interp.io, f.pair.car.string.bytes, self.allocator, .limited(1 * 1024 * 1024)) catch return ElzError.FileNotFound;
                     var forms = @import("parser.zig").readAll(source, self.allocator) catch |e| return e;
                     defer forms.deinit(self.allocator);
                     for (forms.items) |form| {

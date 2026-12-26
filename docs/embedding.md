@@ -188,3 +188,27 @@ When the filesystem is enabled, scripts can `(load "file.elz")`, `(include "file
 ## The REPL as a Reference
 
 `src/main.zig` is a complete embedding. It keeps the interpreter on the Zig stack, protects its REPL state and parsed forms with explicit roots, captures `argv` for `command-line`, and runs a read-eval-print loop with `evalForm` and per-form error reporting. The programs in `examples/zig/` are smaller and show the FFI patterns above.
+
+## Freestanding and MCU Embedding
+
+On targets without an operating system or OS allocator, initialize the interpreter inside a caller-owned buffer with `Interpreter.initInBuffer` and supply console and clock callbacks through `elz.Host`.
+
+```zig
+var memory: [128 * 1024]u8 align(16) = undefined;
+var interp = try elz.Interpreter.initInBuffer(&memory, .{
+    .enable_filesystem = false,
+    .enable_process = false,
+    .load_stdlib = false,
+    .initial_vm_stack = 128,
+    .initial_vm_frames = 32,
+    .host = .{
+        .write = my_write,
+        .read_byte = my_read_byte,
+        .time_ms = my_time_ms,
+        .sleep_ms = my_sleep_ms,
+    },
+});
+defer interp.deinit();
+```
+
+Build the static library for Cortex-M33 with `make build-mcu`. See `tools/pico-interp` for a Pico 2 WH test harness.

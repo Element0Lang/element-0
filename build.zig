@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const io = b.graph.io;
 
     const is_wasm = target.result.cpu.arch.isWasm();
+    const is_freestanding = target.result.os.tag == .freestanding;
 
     // --- Library Setup ---
     const lib_source = b.path("src/lib.zig");
@@ -22,7 +23,7 @@ pub fn build(b: *std.Build) void {
         .name = "elz",
         .root_module = lib_module,
     });
-    lib_module.linkSystemLibrary("c", .{});
+    if (!is_freestanding) lib_module.linkSystemLibrary("c", .{});
     b.installArtifact(lib);
 
     // Export the module so downstream projects can use it
@@ -31,12 +32,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    exported_module.linkSystemLibrary("c", .{});
+    if (!is_freestanding) exported_module.linkSystemLibrary("c", .{});
 
     // --- REPL Executable ---
     // The REPL needs a terminal, signals, and process arguments, none of which
-    // exist on wasm, so only the library and the examples are built there.
-    const repl_exe: ?*std.Build.Step.Compile = if (is_wasm) null else blk: {
+    // exist on wasm or freestanding targets, so only the library is built there.
+    const repl_exe: ?*std.Build.Step.Compile = if (is_wasm or is_freestanding) null else blk: {
         const repl_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -102,7 +103,7 @@ pub fn build(b: *std.Build) void {
     const lib_unit_tests = b.addTest(.{
         .root_module = test_module,
     });
-    test_module.linkSystemLibrary("c", .{});
+    if (!is_freestanding) test_module.linkSystemLibrary("c", .{});
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
@@ -160,40 +161,42 @@ pub fn build(b: *std.Build) void {
     }
 
     // --- Example Setup ---
-    const examples_path = "examples/zig";
-    var examples_dir = Io.Dir.cwd().openDir(io, examples_path, .{ .iterate = true }) catch |err| {
-        if (err == error.FileNotFound) return;
-        std.debug.print("Can't open 'examples/zig' directory: {s}\n", .{@errorName(err)});
-        @panic("Can't open 'examples/zig' directory");
-    };
-    defer examples_dir.close(io);
+    if (!is_freestanding) {
+        const examples_path = "examples/zig";
+        var examples_dir = Io.Dir.cwd().openDir(io, examples_path, .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) return;
+            std.debug.print("Can't open 'examples/zig' directory: {s}\n", .{@errorName(err)});
+            @panic("Can't open 'examples/zig' directory");
+        };
+        defer examples_dir.close(io);
 
-    var dir_iter = examples_dir.iterate();
-    while (dir_iter.next(io) catch @panic("Failed to iterate examples")) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        var dir_iter = examples_dir.iterate();
+        while (dir_iter.next(io) catch @panic("Failed to iterate examples")) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
 
-        const exe_name = std.fs.path.stem(entry.name);
-        const exe_path = b.fmt("{s}/{s}", .{ examples_path, entry.name });
+            const exe_name = std.fs.path.stem(entry.name);
+            const exe_path = b.fmt("{s}/{s}", .{ examples_path, entry.name });
 
-        const exe_module = b.createModule(.{
-            .root_source_file = b.path(exe_path),
-            .target = target,
-            .optimize = optimize,
-        });
-        exe_module.addImport("elz", lib_module);
+            const exe_module = b.createModule(.{
+                .root_source_file = b.path(exe_path),
+                .target = target,
+                .optimize = optimize,
+            });
+            exe_module.addImport("elz", lib_module);
 
-        const exe = b.addExecutable(.{
-            .name = exe_name,
-            .root_module = exe_module,
-        });
-        exe_module.linkSystemLibrary("c", .{});
-        b.installArtifact(exe);
+            const exe = b.addExecutable(.{
+                .name = exe_name,
+                .root_module = exe_module,
+            });
+            exe_module.linkSystemLibrary("c", .{});
+            b.installArtifact(exe);
 
-        const run_cmd = b.addRunArtifact(exe);
-        const run_step_name = b.fmt("run-{s}", .{exe_name});
-        const run_step_desc = b.fmt("Run the {s} example", .{exe_name});
-        const run_step = b.step(run_step_name, run_step_desc);
-        run_step.dependOn(&run_cmd.step);
+            const run_cmd = b.addRunArtifact(exe);
+            const run_step_name = b.fmt("run-{s}", .{exe_name});
+            const run_step_desc = b.fmt("Run the {s} example", .{exe_name});
+            const run_step = b.step(run_step_name, run_step_desc);
+            run_step.dependOn(&run_cmd.step);
+        }
     }
 
     // --- Run Element 0 Language Tests ---

@@ -120,26 +120,30 @@ pub fn load(interp: *interpreter.Interpreter, env: *core.Environment, args: core
     const filename_val = args.items[0];
     if (filename_val != .string) return interp.fail(ElzError.InvalidArgument, "load: expected a string, got {s}", .{core.typeName(filename_val)});
 
-    const filename = filename_val.string.bytes;
-    if (!interp.beginLoading(filename)) {
-        return interp.fail(ElzError.InvalidArgument, "load: '{s}' loads itself", .{filename});
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "load: filesystem access is unavailable on freestanding targets");
+    } else {
+        const filename = filename_val.string.bytes;
+        if (!interp.beginLoading(filename)) {
+            return interp.fail(ElzError.InvalidArgument, "load: '{s}' loads itself", .{filename});
+        }
+        defer interp.endLoading(filename);
+        const source = std.Io.Dir.cwd().readFileAlloc(interp.io, filename, env.allocator, .limited(1 * 1024 * 1024)) catch |err| {
+            return interp.fail(ElzError.ForeignFunctionError, "Failed to load file '{s}': {s}", .{ filename, @errorName(err) });
+        };
+        defer env.allocator.free(source);
+
+        var forms = parser.readAll(source, env.allocator) catch |e| return e;
+        defer forms.deinit(env.allocator);
+        if (forms.items.len == 0) return Value.unspecified;
+
+        var last_result: Value = .unspecified;
+        for (forms.items) |form| {
+            last_result = try interp.evalForm(&form, fuel);
+        }
+
+        return if (last_result == .unspecified) Value.unspecified else last_result;
     }
-    defer interp.endLoading(filename);
-    const source = std.Io.Dir.cwd().readFileAlloc(interp.io, filename, env.allocator, .limited(1 * 1024 * 1024)) catch |err| {
-        return interp.fail(ElzError.ForeignFunctionError, "Failed to load file '{s}': {s}", .{ filename, @errorName(err) });
-    };
-    defer env.allocator.free(source);
-
-    var forms = parser.readAll(source, env.allocator) catch |e| return e;
-    defer forms.deinit(env.allocator);
-    if (forms.items.len == 0) return Value.unspecified;
-
-    var last_result: Value = .unspecified;
-    for (forms.items) |form| {
-        last_result = try interp.evalForm(&form, fuel);
-    }
-
-    return if (last_result == .unspecified) Value.unspecified else last_result;
 }
 
 /// `read_string` parses a single S-expression from a string.

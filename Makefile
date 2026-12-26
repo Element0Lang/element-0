@@ -34,7 +34,7 @@ SHELL         := /usr/bin/env bash
 # Targets
 ################################################################################
 
-.PHONY: all help build rebuild run run-elz bench bench-report test test-elz test-conformance test-prop test-integ test-all release clean lint format docs serve-docs shell install-deps setup-hooks test-hooks
+.PHONY: all help build rebuild run run-elz bench bench-report build-wasm run-wasm build-mcu test test-elz test-conformance test-prop test-integ test-all release clean lint format docs serve-docs shell install-deps setup-hooks test-hooks
 .DEFAULT_GOAL := help
 
 help: ## Show the help messages for all targets
@@ -107,6 +107,10 @@ build-wasm: ## Build the library and examples for wasm32-wasi into zig-out/wasm
 
 run-wasm: build-wasm ## Run a wasm example under Node's WASI (like 'make run-wasm EXAMPLE=e1_ffi_pow')
 	@node --no-warnings tools/run_wasi.mjs zig-out/wasm/bin/$(EXAMPLE).wasm
+
+build-mcu: ## Build the static library for Cortex-M33 freestanding into zig-out/mcu
+	@echo "Building for thumb-freestanding-eabi (cortex_m33)..."
+	@$(ZIG) build -Dtarget=thumb-freestanding-eabi -Dcpu=cortex_m33 -Doptimize=ReleaseSmall --prefix zig-out/mcu
 
 repl: ## Start the REPL
 	@echo "Starting the REPL..."

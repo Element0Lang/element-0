@@ -13,12 +13,16 @@ pub fn open_input_file(interp: *interpreter.Interpreter, env: *core.Environment,
     const filename_val = args.items[0];
     if (filename_val != .string) return interp.fail(ElzError.InvalidArgument, "open-input-file: expected a string, got {s}", .{core.typeName(filename_val)});
 
-    const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
-    port.* = core.Port.openInput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotFound;
-    errdefer port.close();
-    try interp.gc_state.file_ports.append(std.heap.page_allocator, port);
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "open-input-file: filesystem access is unavailable on freestanding targets");
+    } else {
+        const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
+        port.* = core.Port.openInput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotFound;
+        errdefer port.close();
+        try interp.gc_state.trackFilePort(port);
 
-    return Value{ .port = port };
+        return Value{ .port = port };
+    }
 }
 
 /// `open_output_file` opens a file for writing.
@@ -29,12 +33,16 @@ pub fn open_output_file(interp: *interpreter.Interpreter, env: *core.Environment
     const filename_val = args.items[0];
     if (filename_val != .string) return interp.fail(ElzError.InvalidArgument, "open-output-file: expected a string, got {s}", .{core.typeName(filename_val)});
 
-    const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
-    port.* = core.Port.openOutput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotWritable;
-    errdefer port.close();
-    try interp.gc_state.file_ports.append(std.heap.page_allocator, port);
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "open-output-file: filesystem access is unavailable on freestanding targets");
+    } else {
+        const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
+        port.* = core.Port.openOutput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotWritable;
+        errdefer port.close();
+        try interp.gc_state.trackFilePort(port);
 
-    return Value{ .port = port };
+        return Value{ .port = port };
+    }
 }
 
 /// `close_input_port` closes an input port.

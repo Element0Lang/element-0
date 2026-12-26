@@ -97,7 +97,7 @@ can run out of contiguous space even when its total free space would be enough.
 Objects that own external resources need explicit cleanup. Finalizers are not
 implemented.
 
-## Remaining MCU Work
+## MCU Support
 
 Typed tracing covers parser values, compiled prototypes, environments, VM stacks,
 upvalues, continuations, records, ports, and interpreter state. Rooted native
@@ -107,9 +107,16 @@ tracing of their own, so their owners describe their initialized contents.
 The collector does not scan native stacks or collect inside an allocation.
 Native calls defer collection, except that the rooted `force` primitive may
 collect between promise-chain iterations. `OutOfMemory` remains possible during a long
-native operation. The full MCU interpreter port still needs replacements for
-host I/O, clock, and environment calls, and a memory budget for the standard
-library and compiler.
+native operation.
+
+For freestanding microcontrollers, use `Interpreter.initInBuffer` with a
+caller-owned buffer. No OS allocator is used. Provide console I/O, clock, and
+sleep callbacks through `elz.Host` in `SandboxFlags`. On small heaps, set
+`load_stdlib = false`, `initial_vm_stack`, and `initial_vm_frames` to fit in
+available SRAM. GC thresholds scale automatically with the heap size, and idle
+VM pooling caps at one instance for heaps of 512 KiB or less. Build the
+Cortex-M33 freestanding library with `make build-mcu`. A Pico 2 WH interpreter
+harness is in `tools/pico-interp`.
 
 ## Pico Hardware Test
 

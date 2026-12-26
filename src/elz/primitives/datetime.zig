@@ -8,7 +8,9 @@ const interpreter = @import("../interpreter.zig");
 const filetime_unix_offset: i64 = 116444736000000000;
 
 fn currentTimeMs() i64 {
-    if (comptime builtin.os.tag == .windows) {
+    if (comptime builtin.os.tag == .freestanding) {
+        return 0;
+    } else if (comptime builtin.os.tag == .windows) {
         const filetime = std.os.windows.ntdll.RtlGetSystemTimePrecise();
         return @divFloor(filetime - filetime_unix_offset, 10_000);
     } else {
@@ -19,7 +21,9 @@ fn currentTimeMs() i64 {
 }
 
 fn sleepNs(ns: u64) void {
-    if (comptime builtin.os.tag == .windows) {
+    if (comptime builtin.os.tag == .freestanding) {
+        return;
+    } else if (comptime builtin.os.tag == .windows) {
         // NtDelayExecution uses 100-ns intervals; negative value means relative delay.
         const delay: std.os.windows.LARGE_INTEGER = -@as(i64, @intCast((ns + 99) / 100));
         _ = std.os.windows.ntdll.NtDelayExecution(.FALSE, &delay);
@@ -35,19 +39,19 @@ fn sleepNs(ns: u64) void {
 /// `current_time` returns the current Unix timestamp in seconds.
 /// Syntax: (current-time)
 /// Returns the number of seconds since the Unix epoch (1970-01-01 00:00:00 UTC).
-pub fn current_time(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!core.Value {
+pub fn current_time(interp: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!core.Value {
     if (args.items.len != 0) return ElzError.WrongArgumentCount;
 
-    return core.Value{ .number = @floatFromInt(@divFloor(currentTimeMs(), 1000)) };
+    return core.Value{ .number = @floatFromInt(@divFloor(interp.nowMs(), 1000)) };
 }
 
 /// `current_time_ms` returns the current time in milliseconds since epoch.
 /// Syntax: (current-time-ms)
 /// Returns the number of milliseconds since the Unix epoch.
-pub fn current_time_ms(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!core.Value {
+pub fn current_time_ms(interp: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!core.Value {
     if (args.items.len != 0) return ElzError.WrongArgumentCount;
 
-    return core.Value{ .number = @floatFromInt(currentTimeMs()) };
+    return core.Value{ .number = @floatFromInt(interp.nowMs()) };
 }
 
 /// `time_to_components` converts a Unix timestamp to date/time components.
@@ -112,6 +116,11 @@ pub fn sleep_ms(interp: *interpreter.Interpreter, _: *core.Environment, args: co
     if (!std.math.isFinite(ms) or ms < 0 or @floor(ms) != ms) return ElzError.InvalidArgument;
     // Cap at about 292 years so the nanosecond count fits in u64.
     if (ms > 9.2e12) return ElzError.InvalidArgument;
+
+    if (interp.flags.host.sleep_ms) |f| {
+        f(interp.flags.host.context, @intFromFloat(ms));
+        return core.Value.unspecified;
+    }
 
     const ns: u64 = @intFromFloat(ms * 1_000_000);
     sleepNs(ns);

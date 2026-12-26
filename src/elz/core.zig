@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const errors = @import("errors.zig");
 pub const ElzError = errors.ElzError;
 const interpreter = @import("interpreter.zig");
@@ -488,19 +489,32 @@ pub const Port = struct {
     pub const Kind = union(enum) {
         /// An OS file handle.
         file: FileKind,
+        /// A host-provided byte callback port (for freestanding/MCU targets or custom streams).
+        callback: CallbackKind,
         /// An input port reading from an immutable string.
         string_input: StringInputKind,
         /// An output port accumulating into a growable buffer.
         string_output: StringOutputKind,
     };
 
-    pub const FileKind = struct {
-        file: std.Io.File,
-        io: std.Io,
-        /// When true, `close` does not close the underlying file handle
-        /// (used for stdin/stdout which are shared with the host process).
-        persistent: bool = false,
+    pub const CallbackKind = struct {
+        context: ?*anyopaque = null,
+        read_byte: ?*const fn (ctx: ?*anyopaque) ?u8 = null,
+        write: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
     };
+
+    pub const FileKind = if (builtin.os.tag == .freestanding)
+        struct {
+            persistent: bool = false,
+        }
+    else
+        struct {
+            file: std.Io.File,
+            io: std.Io,
+            /// When true, `close` does not close the underlying file handle
+            /// (used for stdin/stdout which are shared with the host process).
+            persistent: bool = false,
+        };
 
     pub const StringInputKind = struct {
         source: []const u8,
@@ -513,36 +527,58 @@ pub const Port = struct {
         allocator: std.mem.Allocator,
     };
 
-    /// Wraps an already-open file as a port without taking ownership of the close.
-    pub fn fromStandard(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, is_input: bool, name: []const u8) !Port {
+    /// Wraps host byte callbacks as an input or output port.
+    pub fn fromCallback(allocator: std.mem.Allocator, cb: CallbackKind, is_input: bool, name: []const u8) !Port {
         return .{
-            .kind = .{ .file = .{ .file = file, .io = io, .persistent = true } },
+            .kind = .{ .callback = cb },
             .is_input = is_input,
             .is_open = true,
             .name = try allocator.dupe(u8, name),
         };
     }
 
-    pub fn openInput(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !Port {
-        const file = try std.Io.Dir.cwd().openFile(io, name, .{});
-        errdefer file.close(io);
-        return .{
-            .kind = .{ .file = .{ .file = file, .io = io } },
-            .is_input = true,
-            .is_open = true,
-            .name = try allocator.dupe(u8, name),
-        };
+    /// Wraps an already-open file as a port without taking ownership of the close.
+    pub fn fromStandard(allocator: std.mem.Allocator, io: if (builtin.os.tag == .freestanding) void else std.Io, file: if (builtin.os.tag == .freestanding) void else std.Io.File, is_input: bool, name: []const u8) !Port {
+        if (comptime builtin.os.tag == .freestanding) {
+            return error.Unsupported;
+        } else {
+            return .{
+                .kind = .{ .file = .{ .file = file, .io = io, .persistent = true } },
+                .is_input = is_input,
+                .is_open = true,
+                .name = try allocator.dupe(u8, name),
+            };
+        }
     }
 
-    pub fn openOutput(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !Port {
-        const file = try std.Io.Dir.cwd().createFile(io, name, .{});
-        errdefer file.close(io);
-        return .{
-            .kind = .{ .file = .{ .file = file, .io = io } },
-            .is_input = false,
-            .is_open = true,
-            .name = try allocator.dupe(u8, name),
-        };
+    pub fn openInput(allocator: std.mem.Allocator, io: if (builtin.os.tag == .freestanding) void else std.Io, name: []const u8) !Port {
+        if (comptime builtin.os.tag == .freestanding) {
+            return error.Unsupported;
+        } else {
+            const file = try std.Io.Dir.cwd().openFile(io, name, .{});
+            errdefer file.close(io);
+            return .{
+                .kind = .{ .file = .{ .file = file, .io = io } },
+                .is_input = true,
+                .is_open = true,
+                .name = try allocator.dupe(u8, name),
+            };
+        }
+    }
+
+    pub fn openOutput(allocator: std.mem.Allocator, io: if (builtin.os.tag == .freestanding) void else std.Io, name: []const u8) !Port {
+        if (comptime builtin.os.tag == .freestanding) {
+            return error.Unsupported;
+        } else {
+            const file = try std.Io.Dir.cwd().createFile(io, name, .{});
+            errdefer file.close(io);
+            return .{
+                .kind = .{ .file = .{ .file = file, .io = io } },
+                .is_input = false,
+                .is_open = true,
+                .name = try allocator.dupe(u8, name),
+            };
+        }
     }
 
     /// Creates a string input port that reads from `source` (takes ownership of the slice).
@@ -577,7 +613,9 @@ pub const Port = struct {
         if (!self.is_open) return;
         switch (self.kind) {
             .file => |fk| {
-                if (!fk.persistent) fk.file.close(fk.io);
+                if (comptime builtin.os.tag != .freestanding) {
+                    if (!fk.persistent) fk.file.close(fk.io);
+                }
             },
             else => {},
         }
@@ -635,10 +673,18 @@ pub const Port = struct {
     fn readRawByte(self: *Port) !?u8 {
         switch (self.kind) {
             .file => |fk| {
-                var buf: [1]u8 = undefined;
-                const n = fk.file.readStreaming(fk.io, &.{&buf}) catch return null;
-                if (n == 0) return null;
-                return buf[0];
+                if (comptime builtin.os.tag == .freestanding) {
+                    return null;
+                } else {
+                    var buf: [1]u8 = undefined;
+                    const n = fk.file.readStreaming(fk.io, &.{&buf}) catch return null;
+                    if (n == 0) return null;
+                    return buf[0];
+                }
+            },
+            .callback => |cb| {
+                const reader = cb.read_byte orelse return null;
+                return reader(cb.context);
             },
             .string_input => |*sk| {
                 if (sk.pos >= sk.source.len) return null;
@@ -705,7 +751,16 @@ pub const Port = struct {
     pub fn writeString(self: *Port, str: []const u8) !void {
         if (self.is_input or !self.is_open) return error.InvalidPort;
         switch (self.kind) {
-            .file => |fk| try fk.file.writeStreamingAll(fk.io, str),
+            .file => |fk| {
+                if (comptime builtin.os.tag == .freestanding) {
+                    return error.InvalidPort;
+                } else {
+                    try fk.file.writeStreamingAll(fk.io, str);
+                }
+            },
+            .callback => |cb| {
+                if (cb.write) |writer| writer(cb.context, str);
+            },
             .string_output => |*sk| try sk.buffer.appendSlice(sk.allocator, str),
             .string_input => return error.InvalidPort,
         }
