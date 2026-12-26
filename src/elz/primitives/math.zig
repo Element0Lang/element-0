@@ -12,7 +12,7 @@ fn toF64(v: Value) f64 {
         .number => |n| n,
         .exact_integer => |n| @as(f64, @floatFromInt(n)),
         .bigint => |b| bigint.toF64(b),
-        .rational => |r| @as(f64, @floatFromInt(r.numerator)) / @as(f64, @floatFromInt(r.denominator)),
+        .rational => |r| r.toFloat(),
         .complex => |c| c.real, // lossy; callers should check
         else => unreachable,
     };
@@ -39,9 +39,9 @@ pub fn normalizeRational(n: i64, d: i64, alloc: std.mem.Allocator) ElzError!Valu
     return core.normalizeRational(n, d, alloc);
 }
 
-fn ratParts(v: Value) struct { n: i64, d: i64 } {
+fn ratParts(v: Value) struct { n: Value, d: Value } {
     return switch (v) {
-        .exact_integer => |i| .{ .n = i, .d = 1 },
+        .exact_integer, .bigint => .{ .n = v, .d = Value{ .exact_integer = 1 } },
         .rational => |r| .{ .n = r.numerator, .d = r.denominator },
         else => unreachable,
     };
@@ -73,9 +73,8 @@ fn isRealKind(v: Value) bool {
     return v == .number or v == .exact_integer or v == .bigint or v == .rational;
 }
 
-/// Exact arithmetic on two exact operands. Integer results that overflow an
-/// i64 promote to big integers; rationals keep i64 components, so a rational
-/// combined with a big integer reports Overflow.
+/// Exact arithmetic on two exact operands. Integer results and rational
+/// components that overflow an i64 promote to big integers.
 fn exactArith(op: bigint.Op, a: Value, b: Value, alloc: std.mem.Allocator) ElzError!Value {
     if (bigint.isInteger(a) and bigint.isInteger(b)) {
         if (a == .exact_integer and b == .exact_integer) {
@@ -90,23 +89,35 @@ fn exactArith(op: bigint.Op, a: Value, b: Value, alloc: std.mem.Allocator) ElzEr
         }
         return bigint.arith(alloc, op, a, b);
     }
-    if (a == .bigint or b == .bigint) return ElzError.Overflow;
     const ap = ratParts(a);
     const bp = ratParts(b);
-    switch (op) {
-        .add, .sub => {
-            const t1 = try mulOv(ap.n, bp.d);
-            const t2 = try mulOv(bp.n, ap.d);
-            const num = if (op == .add) try addOv(t1, t2) else try subOv(t1, t2);
-            const den = try mulOv(ap.d, bp.d);
-            return normalizeRational(num, den, alloc);
-        },
-        .mul => {
-            const num = try mulOv(ap.n, bp.n);
-            const den = try mulOv(ap.d, bp.d);
-            return normalizeRational(num, den, alloc);
-        },
+    if (ap.n == .exact_integer and ap.d == .exact_integer and bp.n == .exact_integer and bp.d == .exact_integer) {
+        const an = ap.n.exact_integer;
+        const ad = ap.d.exact_integer;
+        const bn = bp.n.exact_integer;
+        const bd = bp.d.exact_integer;
+        const fast: ?ElzError!Value = switch (op) {
+            .add, .sub => blk: {
+                const t1 = mulOv(an, bd) catch break :blk null;
+                const t2 = mulOv(bn, ad) catch break :blk null;
+                const num = (if (op == .add) addOv(t1, t2) else subOv(t1, t2)) catch break :blk null;
+                const den = mulOv(ad, bd) catch break :blk null;
+                break :blk normalizeRational(num, den, alloc);
+            },
+            .mul => blk: {
+                const num = mulOv(an, bn) catch break :blk null;
+                const den = mulOv(ad, bd) catch break :blk null;
+                break :blk normalizeRational(num, den, alloc);
+            },
+        };
+        if (fast) |res| return res;
     }
+    const rat_op: bigint.RatOp = switch (op) {
+        .add => .add,
+        .sub => .sub,
+        .mul => .mul,
+    };
+    return bigint.rationalArith(alloc, rat_op, ap.n, ap.d, bp.n, bp.d);
 }
 
 fn numAdd(a: Value, b: Value, alloc: std.mem.Allocator) ElzError!Value {
@@ -152,22 +163,13 @@ fn numMul(a: Value, b: Value, alloc: std.mem.Allocator) ElzError!Value {
 }
 
 fn numDiv(a: Value, b: Value, alloc: std.mem.Allocator) ElzError!Value {
-    if (isExactKind(a) and isExactKind(b) and (a == .bigint or b == .bigint)) {
-        if (!bigint.isInteger(a) or !bigint.isInteger(b)) return ElzError.Overflow;
-        // An exact quotient stays an integer; anything else would need a
-        // rational with big components, which this build does not have.
-        const d = try bigint.divide(alloc, .trunc, a, b);
-        if (d.r == .exact_integer and d.r.exact_integer == 0) return d.q;
-        return ElzError.Overflow;
-    }
-    if (a == .exact_integer and a.exact_integer == std.math.minInt(i64) and b == .exact_integer and b.exact_integer == -1) return bigint.negate(alloc, a);
     if (isExactKind(a) and isExactKind(b)) {
+        if (a == .exact_integer and b == .exact_integer) {
+            return normalizeRational(a.exact_integer, b.exact_integer, alloc);
+        }
         const ap = ratParts(a);
         const bp = ratParts(b);
-        if (bp.n == 0) return ElzError.DivisionByZero;
-        const num = try mulOv(ap.n, bp.d);
-        const den = try mulOv(ap.d, bp.n);
-        return normalizeRational(num, den, alloc);
+        return bigint.rationalArith(alloc, .div, ap.n, ap.d, bp.n, bp.d);
     }
     if (a == .complex or b == .complex) {
         const ar: f64 = if (a == .complex) a.complex.real else toF64(a);
@@ -195,9 +197,8 @@ fn numNegate(a: Value, alloc: std.mem.Allocator) ElzError!Value {
         },
         .bigint => try bigint.negate(alloc, a),
         .rational => |r| blk: {
-            if (r.numerator == std.math.minInt(i64)) break :blk ElzError.Overflow;
             const new_r = alloc.create(core.Rational) catch return ElzError.OutOfMemory;
-            new_r.* = .{ .numerator = -r.numerator, .denominator = r.denominator };
+            new_r.* = .{ .numerator = try bigint.negate(alloc, r.numerator), .denominator = r.denominator };
             break :blk Value{ .rational = new_r };
         },
         .number => |n| Value{ .number = -n },
@@ -263,34 +264,21 @@ pub fn div(interp: *interpreter.Interpreter, env: *core.Environment, args: core.
     return acc;
 }
 
-fn cmp2(a: Value, b: Value) ElzError!std.math.Order {
+fn cmp2(alloc: std.mem.Allocator, a: Value, b: Value) ElzError!std.math.Order {
     if (!a.isNumeric() or !b.isNumeric()) return ElzError.InvalidArgument;
     // Exact-exact comparison without float loss
-    if (a == .bigint or b == .bigint) {
-        if (bigint.isInteger(a) and bigint.isInteger(b)) return bigint.order(a, b);
-        if (a == .complex or b == .complex) return ElzError.InvalidArgument;
-        if (a == .rational) return if (b.bigint.positive) .lt else .gt; // |rational| < 2^63 <= |bigint|
-        if (b == .rational) return if (a.bigint.positive) .gt else .lt;
-        // Big integer against a float.
-        const big_side = if (a == .bigint) a else b;
-        const f = if (a == .bigint) b.number else a.number;
-        const o = try cmpBigFloat(big_side, f);
-        return if (a == .bigint) o else switch (o) {
-            .lt => .gt,
-            .gt => .lt,
-            .eq => .eq,
-        };
-    }
     if (isExactKind(a) and isExactKind(b)) {
+        if (bigint.isInteger(a) and bigint.isInteger(b)) return bigint.order(a, b);
         const ap = ratParts(a);
         const bp = ratParts(b);
-        // ap.n/ap.d vs bp.n/bp.d -> compare ap.n * bp.d vs bp.n * ap.d (both
-        // denominators positive). The products can exceed an i64, so widen.
-        const lhs = @as(i128, ap.n) * @as(i128, bp.d);
-        const rhs = @as(i128, bp.n) * @as(i128, ap.d);
-        if (lhs < rhs) return .lt;
-        if (lhs > rhs) return .gt;
-        return .eq;
+        if (ap.n == .exact_integer and ap.d == .exact_integer and bp.n == .exact_integer and bp.d == .exact_integer) {
+            // ap.n/ap.d vs bp.n/bp.d -> compare ap.n * bp.d vs bp.n * ap.d (both
+            // denominators positive). The products can exceed an i64, so widen.
+            const lhs = @as(i128, ap.n.exact_integer) * @as(i128, bp.d.exact_integer);
+            const rhs = @as(i128, bp.n.exact_integer) * @as(i128, ap.d.exact_integer);
+            return std.math.order(lhs, rhs);
+        }
+        return bigint.orderRational(alloc, ap.n, ap.d, bp.n, bp.d);
     }
     if (a == .complex or b == .complex) return ElzError.InvalidArgument;
     if (a == .number and b == .number) {
@@ -301,70 +289,57 @@ fn cmp2(a: Value, b: Value) ElzError!std.math.Order {
     }
     // One exact and one inexact operand: compare exactly instead of rounding
     // the exact side to a float, so `=` stays transitive.
-    if (a == .number) return switch (try cmpExactFloat(b, a.number)) {
+    if (a == .number) return switch (try cmpExactFloat(alloc, b, a.number)) {
         .lt => .gt,
         .gt => .lt,
         .eq => .eq,
     };
-    return cmpExactFloat(a, b.number);
-}
-
-fn cmpBigFloat(big: Value, f: f64) ElzError!std.math.Order {
-    if (std.math.isNan(f)) return ElzError.InvalidArgument;
-    if (std.math.isInf(f)) return if (f > 0) .lt else .gt;
-    const approx = toF64(big);
-    if (approx < f) return .lt;
-    if (approx > f) return .gt;
-    // Equal as floats: the float is integral at this magnitude, so compare exactly.
-    const alloc = std.heap.page_allocator;
-    const exact_f = bigint.fromIntegralFloat(alloc, f) catch return .eq;
-    defer if (exact_f == .bigint) {
-        alloc.free(exact_f.bigint.limbs);
-        alloc.destroy(exact_f.bigint);
-    };
-    return bigint.order(big, exact_f);
+    return cmpExactFloat(alloc, a, b.number);
 }
 
 /// Compares an exact number with a float without loss of precision.
-fn cmpExactFloat(exact: Value, f: f64) ElzError!std.math.Order {
+fn cmpExactFloat(alloc: std.mem.Allocator, exact: Value, f: f64) ElzError!std.math.Order {
     if (std.math.isNan(f)) return ElzError.InvalidArgument;
     if (std.math.isInf(f)) return if (f > 0) .lt else .gt;
     const p = ratParts(exact);
-    if (f == 0) return std.math.order(p.n, 0);
-    if (p.n <= 0 and f > 0) return .lt;
-    if (p.n >= 0 and f < 0) return .gt;
+    if (p.n == .exact_integer and p.d == .exact_integer) {
+        const pn = p.n.exact_integer;
+        const pd = p.d.exact_integer;
+        if (f == 0) return std.math.order(pn, 0);
+        if (pn <= 0 and f > 0) return .lt;
+        if (pn >= 0 and f < 0) return .gt;
 
-    // Both p.n and f have the same non-zero sign; compare magnitudes.
-    const fr = std.math.frexp(@abs(f));
-    const mantissa: u128 = @intFromFloat(fr.significand * 9007199254740992.0); // 2^53
-    const exp: i32 = fr.exponent - 53;
-    const lhs_mag: u128 = @abs(p.n);
-    const rhs_base: u128 = @as(u128, @intCast(p.d)) * mantissa;
+        // Both pn and f have the same non-zero sign; compare magnitudes.
+        const fr = std.math.frexp(@abs(f));
+        const mantissa: u128 = @intFromFloat(fr.significand * 9007199254740992.0); // 2^53
+        const exp: i32 = fr.exponent - 53;
+        const lhs_mag: u128 = @abs(pn);
+        const rhs_base: u128 = @as(u128, @intCast(pd)) * mantissa;
 
-    const mag_order: std.math.Order = if (exp >= 0) blk: {
-        // Compare lhs_mag (<= 2^63) with rhs_base * 2^exp.
-        if (exp >= 64) break :blk .lt;
-        const shift: u7 = @intCast(exp);
-        if (shift > 0 and (rhs_base >> @intCast(64 - @as(u8, shift))) > 0) break :blk .lt;
-        break :blk std.math.order(lhs_mag, rhs_base << shift);
-    } else blk: {
-        // Compare lhs_mag * 2^(-exp) with rhs_base (< 2^116).
-        const neg_exp: u32 = @intCast(-exp);
-        if (neg_exp >= 116) break :blk .gt;
-        const shift: u7 = @intCast(neg_exp);
-        if (shift > 0 and (lhs_mag >> @intCast(116 - @as(u8, shift))) > 0) break :blk .gt;
-        break :blk std.math.order(lhs_mag << shift, rhs_base);
-    };
+        const mag_order: std.math.Order = if (exp >= 0) blk: {
+            if (exp >= 64) break :blk .lt;
+            const shift: u7 = @intCast(exp);
+            if (shift > 0 and (rhs_base >> @intCast(64 - @as(u8, shift))) > 0) break :blk .lt;
+            break :blk std.math.order(lhs_mag, rhs_base << shift);
+        } else blk: {
+            const neg_exp: u32 = @intCast(-exp);
+            if (neg_exp >= 116) break :blk .gt;
+            const shift: u7 = @intCast(neg_exp);
+            if (shift > 0 and (lhs_mag >> @intCast(116 - @as(u8, shift))) > 0) break :blk .gt;
+            break :blk std.math.order(lhs_mag << shift, rhs_base);
+        };
 
-    return if (p.n > 0) mag_order else switch (mag_order) {
-        .lt => .gt,
-        .gt => .lt,
-        .eq => .eq,
-    };
+        return if (pn > 0) mag_order else switch (mag_order) {
+            .lt => .gt,
+            .gt => .lt,
+            .eq => .eq,
+        };
+    }
+    return bigint.cmpExactFloat(alloc, p.n, p.d, f);
 }
 
 /// Chained n-ary comparison: true when every adjacent pair satisfies `ok`.
-fn chainCompare(args: core.ValueList, comptime ok: fn (std.math.Order) bool) ElzError!Value {
+fn chainCompare(alloc: std.mem.Allocator, args: core.ValueList, comptime ok: fn (std.math.Order) bool) ElzError!Value {
     if (args.items.len < 2) return ElzError.WrongArgumentCount;
     for (args.items[0 .. args.items.len - 1], args.items[1..]) |a, b| {
         // A NaN operand makes every ordering false.
@@ -372,53 +347,53 @@ fn chainCompare(args: core.ValueList, comptime ok: fn (std.math.Order) bool) Elz
             if (!a.isNumeric() or !b.isNumeric()) return ElzError.InvalidArgument;
             return Value{ .boolean = false };
         }
-        const o = try cmp2(a, b);
+        const o = try cmp2(alloc, a, b);
         if (!ok(o)) return Value{ .boolean = false };
     }
     return Value{ .boolean = true };
 }
 
-pub fn le(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
-    return chainCompare(args, struct {
+pub fn le(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+    return chainCompare(env.allocator, args, struct {
         fn ok(o: std.math.Order) bool {
             return o != .gt;
         }
     }.ok);
 }
 
-pub fn lt(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
-    return chainCompare(args, struct {
+pub fn lt(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+    return chainCompare(env.allocator, args, struct {
         fn ok(o: std.math.Order) bool {
             return o == .lt;
         }
     }.ok);
 }
 
-pub fn ge(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
-    return chainCompare(args, struct {
+pub fn ge(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+    return chainCompare(env.allocator, args, struct {
         fn ok(o: std.math.Order) bool {
             return o != .lt;
         }
     }.ok);
 }
 
-pub fn gt(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
-    return chainCompare(args, struct {
+pub fn gt(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+    return chainCompare(env.allocator, args, struct {
         fn ok(o: std.math.Order) bool {
             return o == .gt;
         }
     }.ok);
 }
 
-pub fn eq_num(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn eq_num(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len < 2) return ElzError.WrongArgumentCount;
     for (args.items[0 .. args.items.len - 1], args.items[1..]) |ca, cb| {
-        if (!try numEq2(ca, cb)) return Value{ .boolean = false };
+        if (!try numEq2(env.allocator, ca, cb)) return Value{ .boolean = false };
     }
     return Value{ .boolean = true };
 }
 
-fn numEq2(a: Value, b: Value) ElzError!bool {
+fn numEq2(alloc: std.mem.Allocator, a: Value, b: Value) ElzError!bool {
     if (!a.isNumeric() or !b.isNumeric()) return ElzError.InvalidArgument;
     if (a == .complex or b == .complex) {
         const ar: f64 = if (a == .complex) a.complex.real else toF64(a);
@@ -428,7 +403,7 @@ fn numEq2(a: Value, b: Value) ElzError!bool {
         return ar == br and ai == bi;
     }
     if ((a == .number and std.math.isNan(a.number)) or (b == .number and std.math.isNan(b.number))) return false;
-    const o = try cmp2(a, b);
+    const o = try cmp2(alloc, a, b);
     return o == .eq;
 }
 
@@ -568,7 +543,7 @@ fn contaminate(best: Value, saw_inexact: bool) ElzError!Value {
     return Value{ .number = best.asFloat() orelse return ElzError.InvalidArgument };
 }
 
-pub fn max(interp: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn max(interp: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len == 0) return ElzError.WrongArgumentCount;
     var best = args.items[0];
     if (!best.isNumeric()) return interp.fail(ElzError.InvalidArgument, "max: expected a number, got {s}", .{core.typeName(best)});
@@ -580,7 +555,7 @@ pub fn max(interp: *interpreter.Interpreter, _: *core.Environment, args: core.Va
             best = Value{ .number = std.math.nan(f64) };
             continue;
         }
-        const o = try cmp2(arg, best);
+        const o = try cmp2(env.allocator, arg, best);
         if (o == .gt) best = arg;
     }
     return contaminate(best, saw_inexact);
@@ -590,7 +565,7 @@ fn isNanValue(v: Value) bool {
     return v == .number and std.math.isNan(v.number);
 }
 
-pub fn min(interp: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn min(interp: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len == 0) return ElzError.WrongArgumentCount;
     var best = args.items[0];
     if (!best.isNumeric()) return interp.fail(ElzError.InvalidArgument, "min: expected a number, got {s}", .{core.typeName(best)});
@@ -602,7 +577,7 @@ pub fn min(interp: *interpreter.Interpreter, _: *core.Environment, args: core.Va
             best = Value{ .number = std.math.nan(f64) };
             continue;
         }
-        const o = try cmp2(arg, best);
+        const o = try cmp2(env.allocator, arg, best);
         if (o == .lt) best = arg;
     }
     return contaminate(best, saw_inexact);
@@ -635,65 +610,80 @@ fn roundHalfEven(x: f64) f64 {
 
 /// Rounds the exact rational n/d with the given mode. All four operations keep
 /// exactness, so the result is always an exact integer here.
-fn roundRational(n: i64, d: i64, comptime mode: enum { floor, ceiling, truncate, round }) ElzError!Value {
-    const q = @divFloor(n, d); // d > 0 in canonical form
-    const rem: i128 = @as(i128, n) - @as(i128, q) * @as(i128, d);
-    const result: i128 = switch (mode) {
-        .floor => q,
-        .ceiling => if (rem != 0) @as(i128, q) + 1 else q,
-        .truncate => @divTrunc(n, d),
+fn roundRational(alloc: std.mem.Allocator, n_val: Value, d_val: Value, comptime mode: enum { floor, ceiling, truncate, round }) ElzError!Value {
+    if (n_val == .exact_integer and d_val == .exact_integer) {
+        const n = n_val.exact_integer;
+        const d = d_val.exact_integer;
+        const q = @divFloor(n, d); // d > 0 in canonical form
+        const rem: i128 = @as(i128, n) - @as(i128, q) * @as(i128, d);
+        const result: i128 = switch (mode) {
+            .floor => q,
+            .ceiling => if (rem != 0) @as(i128, q) + 1 else q,
+            .truncate => @divTrunc(n, d),
+            .round => blk: {
+                const twice = rem * 2;
+                if (twice > d) break :blk @as(i128, q) + 1;
+                if (twice < d) break :blk q;
+                break :blk if (@rem(q, 2) == 0) @as(i128, q) else @as(i128, q) + 1;
+            },
+        };
+        return bigint.fromI128(alloc, result);
+    }
+    const div_mode: bigint.DivMode = if (mode == .truncate) .trunc else .floor;
+    const qr = try bigint.divide(alloc, div_mode, n_val, d_val);
+    return switch (mode) {
+        .floor, .truncate => qr.q,
+        .ceiling => if (bigint.isZero(qr.r)) qr.q else bigint.arith(alloc, .add, qr.q, Value{ .exact_integer = 1 }),
         .round => blk: {
-            const twice = rem * 2;
-            if (twice > d) break :blk @as(i128, q) + 1;
-            if (twice < d) break :blk q;
-            // Exactly halfway: pick the even neighbour.
-            break :blk if (@rem(q, 2) == 0) @as(i128, q) else @as(i128, q) + 1;
+            const twice = try bigint.arith(alloc, .mul, qr.r, Value{ .exact_integer = 2 });
+            const o = bigint.order(twice, d_val);
+            if (o == .gt) break :blk try bigint.arith(alloc, .add, qr.q, Value{ .exact_integer = 1 });
+            if (o == .lt) break :blk qr.q;
+            break :blk if (bigint.isEven(qr.q)) qr.q else try bigint.arith(alloc, .add, qr.q, Value{ .exact_integer = 1 });
         },
     };
-    if (result > std.math.maxInt(i64) or result < std.math.minInt(i64)) return ElzError.Overflow;
-    return Value{ .exact_integer = @intCast(result) };
 }
 
-pub fn floor_fn(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn floor_fn(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 1) return ElzError.WrongArgumentCount;
     const v = args.items[0];
     switch (v) {
         .exact_integer, .bigint => return v,
-        .rational => |r| return roundRational(r.numerator, r.denominator, .floor),
+        .rational => |r| return roundRational(env.allocator, r.numerator, r.denominator, .floor),
         // An inexact argument yields an inexact integer (R7RS 6.2.6).
         .number => |n| return Value{ .number = @floor(n) },
         else => return ElzError.InvalidArgument,
     }
 }
 
-pub fn ceiling(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn ceiling(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 1) return ElzError.WrongArgumentCount;
     const v = args.items[0];
     switch (v) {
         .exact_integer, .bigint => return v,
-        .rational => |r| return roundRational(r.numerator, r.denominator, .ceiling),
+        .rational => |r| return roundRational(env.allocator, r.numerator, r.denominator, .ceiling),
         .number => |n| return Value{ .number = @ceil(n) },
         else => return ElzError.InvalidArgument,
     }
 }
 
-pub fn round_fn(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn round_fn(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 1) return ElzError.WrongArgumentCount;
     const v = args.items[0];
     switch (v) {
         .exact_integer, .bigint => return v,
-        .rational => |r| return roundRational(r.numerator, r.denominator, .round),
+        .rational => |r| return roundRational(env.allocator, r.numerator, r.denominator, .round),
         .number => |n| return Value{ .number = roundHalfEven(n) },
         else => return ElzError.InvalidArgument,
     }
 }
 
-pub fn truncate(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn truncate(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 1) return ElzError.WrongArgumentCount;
     const v = args.items[0];
     switch (v) {
         .exact_integer, .bigint => return v,
-        .rational => |r| return roundRational(r.numerator, r.denominator, .truncate),
+        .rational => |r| return roundRational(env.allocator, r.numerator, r.denominator, .truncate),
         .number => |n| return Value{ .number = @trunc(n) },
         else => return ElzError.InvalidArgument,
     }
@@ -721,8 +711,7 @@ pub fn expt(_: *interpreter.Interpreter, env: *core.Environment, args: core.Valu
         const mag: u64 = if (e == std.math.minInt(i64)) @as(u64, 1) << 63 else @intCast(-e);
         if (mag > std.math.maxInt(u32)) return ElzError.Overflow;
         const denom = try bigint.pow(env.allocator, a, @intCast(mag));
-        if (denom != .exact_integer) return ElzError.Overflow;
-        return normalizeRational(1, denom.exact_integer, env.allocator);
+        return core.normalizeRationalBig(Value{ .exact_integer = 1 }, denom, env.allocator);
     }
     if (b == .bigint) {
         if (a == .exact_integer and (a.exact_integer == 0 or a.exact_integer == 1)) return a;
@@ -731,30 +720,18 @@ pub fn expt(_: *interpreter.Interpreter, env: *core.Environment, args: core.Valu
     }
     if (a == .rational and b == .exact_integer) {
         const p = ratParts(a);
-        const negative = b.exact_integer < 0;
-        if (negative and p.n == 0) return ElzError.DivisionByZero;
-        // Magnitude of the exponent, computed without overflowing on minInt.
-        const exp_abs: u64 = if (negative) absU64(b.exact_integer) else @intCast(b.exact_integer);
-        var num: i64 = 1;
-        var den: i64 = 1;
-        var base_n = p.n;
-        var base_d = p.d;
-        var exp = exp_abs;
-        while (exp > 0) : (exp >>= 1) {
-            if ((exp & 1) == 1) {
-                num = try mulOv(num, base_n);
-                den = try mulOv(den, base_d);
-            }
-            if (exp > 1) {
-                base_n = try mulOv(base_n, base_n);
-                base_d = try mulOv(base_d, base_d);
-            }
-        }
-        // A negative exponent inverts the result.
+        const e = b.exact_integer;
+        const negative = e < 0;
+        if (negative and bigint.isZero(p.n)) return ElzError.DivisionByZero;
+        const exp_abs: u64 = if (negative) absU64(e) else @intCast(e);
+        if (exp_abs > std.math.maxInt(u32)) return ElzError.Overflow;
+        const exp_u32: u32 = @intCast(exp_abs);
+        const num = try bigint.pow(env.allocator, p.n, exp_u32);
+        const den = try bigint.pow(env.allocator, p.d, exp_u32);
         return if (negative)
-            normalizeRational(den, num, env.allocator)
+            core.normalizeRationalBig(den, num, env.allocator)
         else
-            normalizeRational(num, den, env.allocator);
+            core.normalizeRationalBig(num, den, env.allocator);
     }
     if (a == .complex or b == .complex) {
         // z^w = exp(w * log z), with 0^w = 0 for a nonzero w.
@@ -827,7 +804,7 @@ pub fn zero_p(_: *interpreter.Interpreter, _: *core.Environment, args: core.Valu
     return Value{ .boolean = switch (v) {
         .exact_integer => |i| i == 0,
         .bigint => false,
-        .rational => |r| r.numerator == 0,
+        .rational => |r| bigint.isZero(r.numerator),
         .number => |n| n == 0,
         .complex => |c| c.real == 0 and c.imag == 0,
         else => return ElzError.InvalidArgument,
@@ -840,7 +817,7 @@ pub fn positive_p(_: *interpreter.Interpreter, _: *core.Environment, args: core.
     return Value{ .boolean = switch (v) {
         .exact_integer => |i| i > 0,
         .bigint => |b| b.positive,
-        .rational => |r| r.numerator > 0,
+        .rational => |r| bigint.isPositive(r.numerator),
         .number => |n| n > 0,
         else => return ElzError.InvalidArgument,
     } };
@@ -852,7 +829,7 @@ pub fn negative_p(_: *interpreter.Interpreter, _: *core.Environment, args: core.
     return Value{ .boolean = switch (v) {
         .exact_integer => |i| i < 0,
         .bigint => |b| !b.positive,
-        .rational => |r| r.numerator < 0,
+        .rational => |r| bigint.isNegative(r.numerator),
         .number => |n| n < 0,
         else => return ElzError.InvalidArgument,
     } };
@@ -868,9 +845,9 @@ pub fn abs_fn(_: *interpreter.Interpreter, env: *core.Environment, args: core.Va
         },
         .bigint => try bigint.abs(env.allocator, v),
         .rational => |r| blk: {
-            if (r.numerator == std.math.minInt(i64)) break :blk ElzError.Overflow;
+            if (!bigint.isNegative(r.numerator)) break :blk v;
             const new_r = env.allocator.create(core.Rational) catch return ElzError.OutOfMemory;
-            new_r.* = .{ .numerator = if (r.numerator < 0) -r.numerator else r.numerator, .denominator = r.denominator };
+            new_r.* = .{ .numerator = try bigint.abs(env.allocator, r.numerator), .denominator = r.denominator };
             break :blk Value{ .rational = new_r };
         },
         .number => |n| Value{ .number = @abs(n) },
@@ -884,7 +861,7 @@ pub fn exact_to_inexact(_: *interpreter.Interpreter, _: *core.Environment, args:
     return switch (v) {
         .exact_integer => |i| Value{ .number = @floatFromInt(i) },
         .bigint => |b| Value{ .number = bigint.toF64(b) },
-        .rational => |r| Value{ .number = @as(f64, @floatFromInt(r.numerator)) / @as(f64, @floatFromInt(r.denominator)) },
+        .rational => |r| Value{ .number = r.toFloat() },
         .number => v,
         .complex => v,
         else => ElzError.InvalidArgument,
@@ -900,8 +877,9 @@ pub fn inexact_to_exact(_: *interpreter.Interpreter, env: *core.Environment, arg
             if (std.math.isNan(n) or std.math.isInf(n)) break :blk ElzError.InvalidArgument;
             // Integral floats of any magnitude become exact integers.
             if (@floor(n) == n) break :blk try bigint.fromIntegralFloat(env.allocator, n);
-            const r = try dyadicFromFloat(n);
-            break :blk try ratToValue(r, false, env.allocator);
+            var r = try bigRatFromFloat(env.allocator, n);
+            defer r.deinit();
+            break :blk try bigint.normalizeRationalManaged(env.allocator, &r.n, &r.d);
         },
         else => ElzError.InvalidArgument,
     };
@@ -1026,162 +1004,326 @@ pub fn lcm_fn(_: *interpreter.Interpreter, env: *core.Environment, args: core.Va
 
 // --- Rational accessors ---
 
-const Rat128 = struct { n: i128, d: i128 };
+const BigRat = struct {
+    n: bigint.Managed,
+    d: bigint.Managed,
 
-const RAT128_LIMIT: i128 = 1 << 96;
-
-fn gcdI128(a: i128, b: i128) i128 {
-    var x = if (a < 0) -a else a;
-    var y = if (b < 0) -b else b;
-    while (y != 0) {
-        const t = y;
-        y = @rem(x, y);
-        x = t;
+    fn deinit(self: *BigRat) void {
+        self.n.deinit();
+        self.d.deinit();
     }
-    return x;
+
+    fn initSet(alloc: std.mem.Allocator, n: i64, d: i64) ElzError!BigRat {
+        var mn = bigint.Managed.initSet(alloc, n) catch return ElzError.OutOfMemory;
+        errdefer mn.deinit();
+        const md = bigint.Managed.initSet(alloc, d) catch return ElzError.OutOfMemory;
+        return .{ .n = mn, .d = md };
+    }
+
+    fn clone(self: *const BigRat) ElzError!BigRat {
+        var cn = self.n.clone() catch return ElzError.OutOfMemory;
+        errdefer cn.deinit();
+        const cd = self.d.clone() catch return ElzError.OutOfMemory;
+        return .{ .n = cn, .d = cd };
+    }
+};
+
+fn bigRatNorm(alloc: std.mem.Allocator, num_in: *const bigint.Managed, den_in: *const bigint.Managed) ElzError!BigRat {
+    if (den_in.eqlZero()) return ElzError.DivisionByZero;
+    if (num_in.eqlZero()) return BigRat.initSet(alloc, 0, 1);
+
+    var n = num_in.clone() catch return ElzError.OutOfMemory;
+    errdefer n.deinit();
+    var d = den_in.clone() catch return ElzError.OutOfMemory;
+    errdefer d.deinit();
+    if (!d.isPositive()) {
+        n.negate();
+        d.negate();
+    }
+    var abs_n = n.clone() catch return ElzError.OutOfMemory;
+    defer abs_n.deinit();
+    abs_n.abs();
+    var g = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer g.deinit();
+    g.gcd(&abs_n, &d) catch return ElzError.OutOfMemory;
+    if (!(g.fits(i64) and (g.toInt(i64) catch 0) == 1)) {
+        var rem = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer rem.deinit();
+        var rn = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer rn.deinit();
+        var rd = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer rd.deinit();
+        rn.divTrunc(&rem, &n, &g) catch return ElzError.OutOfMemory;
+        rd.divTrunc(&rem, &d, &g) catch return ElzError.OutOfMemory;
+        n.swap(&rn);
+        d.swap(&rd);
+    }
+    return .{ .n = n, .d = d };
 }
 
-fn ratNorm(n: i128, d: i128) ElzError!Rat128 {
-    if (d == 0) return ElzError.DivisionByZero;
-    const sign: i128 = if (d < 0) -1 else 1;
-    const g = gcdI128(n, d);
-    const rn = if (g == 0) n else sign * @divExact(n, g);
-    const rd = if (g == 0) d else sign * @divExact(d, g);
-    if (rn > RAT128_LIMIT or rn < -RAT128_LIMIT or rd > RAT128_LIMIT) return ElzError.Overflow;
-    return .{ .n = rn, .d = rd };
+fn bigRatAdd(alloc: std.mem.Allocator, a: *const BigRat, b: *const BigRat) ElzError!BigRat {
+    var t1 = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer t1.deinit();
+    var t2 = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer t2.deinit();
+    var n = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer n.deinit();
+    var d = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer d.deinit();
+    t1.mul(&a.n, &b.d) catch return ElzError.OutOfMemory;
+    t2.mul(&b.n, &a.d) catch return ElzError.OutOfMemory;
+    n.add(&t1, &t2) catch return ElzError.OutOfMemory;
+    d.mul(&a.d, &b.d) catch return ElzError.OutOfMemory;
+    return bigRatNorm(alloc, &n, &d);
 }
 
-fn ratSub128(a: Rat128, b: Rat128) ElzError!Rat128 {
-    return ratNorm(a.n * b.d - b.n * a.d, a.d * b.d);
+fn bigRatSub(alloc: std.mem.Allocator, a: *const BigRat, b: *const BigRat) ElzError!BigRat {
+    var t1 = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer t1.deinit();
+    var t2 = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer t2.deinit();
+    var n = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer n.deinit();
+    var d = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer d.deinit();
+    t1.mul(&a.n, &b.d) catch return ElzError.OutOfMemory;
+    t2.mul(&b.n, &a.d) catch return ElzError.OutOfMemory;
+    n.sub(&t1, &t2) catch return ElzError.OutOfMemory;
+    d.mul(&a.d, &b.d) catch return ElzError.OutOfMemory;
+    return bigRatNorm(alloc, &n, &d);
 }
 
-fn ratAdd128(a: Rat128, b: Rat128) ElzError!Rat128 {
-    return ratNorm(a.n * b.d + b.n * a.d, a.d * b.d);
+fn bigRatLt(alloc: std.mem.Allocator, a: *const BigRat, b: *const BigRat) ElzError!bool {
+    var lhs = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer lhs.deinit();
+    var rhs = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer rhs.deinit();
+    lhs.mul(&a.n, &b.d) catch return ElzError.OutOfMemory;
+    rhs.mul(&b.n, &a.d) catch return ElzError.OutOfMemory;
+    return lhs.order(rhs) == .lt;
 }
 
-fn ratRecip128(a: Rat128) ElzError!Rat128 {
-    return ratNorm(a.d, a.n);
-}
-
-fn ratLt128(a: Rat128, b: Rat128) bool {
-    return a.n * b.d < b.n * a.d;
-}
-
-fn ratFloor128(a: Rat128) Rat128 {
-    return .{ .n = @divFloor(a.n, a.d), .d = 1 };
-}
-
-/// Converts a finite f64 to its exact rational value. Binary floats are dyadic
-/// rationals, so repeated doubling terminates; values whose exact form does not
-/// fit in the i128 budget return Overflow.
-fn dyadicFromFloat(x: f64) ElzError!Rat128 {
+/// Converts a finite f64 to its exact reduced rational value with no range limit.
+fn bigRatFromFloat(alloc: std.mem.Allocator, x: f64) ElzError!BigRat {
     if (std.math.isNan(x) or std.math.isInf(x)) return ElzError.InvalidArgument;
-    var v = x;
-    var d: i128 = 1;
-    while (@floor(v) != v) {
-        v *= 2;
-        d *= 2;
-        if (d > RAT128_LIMIT) return ElzError.Overflow;
+    if (x == 0) return BigRat.initSet(alloc, 0, 1);
+    const fr = std.math.frexp(@abs(x));
+    var mantissa: u64 = @intFromFloat(fr.significand * 9007199254740992.0); // 2^53
+    var exp: i32 = fr.exponent - 53;
+    if (mantissa != 0 and exp < 0) {
+        const tz: i32 = @intCast(@ctz(mantissa));
+        const trim = @min(tz, -exp);
+        mantissa >>= @intCast(trim);
+        exp += trim;
     }
-    const limit: f64 = @floatFromInt(RAT128_LIMIT);
-    if (v > limit or v < -limit) return ElzError.Overflow;
-    return .{ .n = @intFromFloat(v), .d = d };
+    var n = bigint.Managed.initSet(alloc, mantissa) catch return ElzError.OutOfMemory;
+    errdefer n.deinit();
+    var d = bigint.Managed.initSet(alloc, 1) catch return ElzError.OutOfMemory;
+    errdefer d.deinit();
+    if (exp >= 0) {
+        var shifted = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer shifted.deinit();
+        shifted.shiftLeft(&n, @intCast(exp)) catch return ElzError.OutOfMemory;
+        n.swap(&shifted);
+    } else {
+        var shifted = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer shifted.deinit();
+        shifted.shiftLeft(&d, @intCast(-exp)) catch return ElzError.OutOfMemory;
+        d.swap(&shifted);
+    }
+    if (x < 0) n.negate();
+    return .{ .n = n, .d = d };
 }
 
-fn ratFromValue(v: Value) ElzError!Rat128 {
+fn bigRatFromValue(alloc: std.mem.Allocator, v: Value) ElzError!BigRat {
     return switch (v) {
-        .exact_integer => |i| .{ .n = i, .d = 1 },
-        .bigint => |b| blk: {
-            const n = bigint.toI128(b) orelse break :blk ElzError.Overflow;
-            if (n > RAT128_LIMIT or n < -RAT128_LIMIT) break :blk ElzError.Overflow;
-            break :blk .{ .n = n, .d = 1 };
+        .exact_integer, .bigint => blk: {
+            var n = try bigint.fromValue(alloc, v);
+            errdefer n.deinit();
+            const d = bigint.Managed.initSet(alloc, 1) catch return ElzError.OutOfMemory;
+            break :blk .{ .n = n, .d = d };
         },
-        .rational => |r| .{ .n = r.numerator, .d = r.denominator },
-        .number => |n| dyadicFromFloat(n),
+        .rational => |r| blk: {
+            var n = try bigint.fromValue(alloc, r.numerator);
+            errdefer n.deinit();
+            const d = try bigint.fromValue(alloc, r.denominator);
+            break :blk .{ .n = n, .d = d };
+        },
+        .number => |n| bigRatFromFloat(alloc, n),
         else => ElzError.InvalidArgument,
     };
 }
 
-fn ratToValue(r: Rat128, inexact: bool, alloc: std.mem.Allocator) ElzError!Value {
+fn bigRatToValue(alloc: std.mem.Allocator, r: *const BigRat, inexact: bool) ElzError!Value {
     if (inexact) {
-        return Value{ .number = @as(f64, @floatFromInt(r.n)) / @as(f64, @floatFromInt(r.d)) };
+        const nv = try bigint.toValue(alloc, &r.n);
+        const dv = try bigint.toValue(alloc, &r.d);
+        return Value{ .number = bigint.ratioToF64(nv, dv) };
     }
-    if (r.d == 1) {
-        return bigint.fromI128(alloc, r.n);
-    }
-    if (r.n > std.math.maxInt(i64) or r.n < std.math.minInt(i64) or r.d > std.math.maxInt(i64)) {
-        return ElzError.Overflow;
-    }
-    return normalizeRational(@intCast(r.n), @intCast(r.d), alloc);
+    return bigint.normalizeRationalManaged(alloc, &r.n, &r.d);
 }
 
-pub fn numerator_fn(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn numerator_fn(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 1) return ElzError.WrongArgumentCount;
     const v = args.items[0];
     return switch (v) {
         .exact_integer, .bigint => v,
-        .rational => |r| Value{ .exact_integer = r.numerator },
+        .rational => |r| r.numerator,
         .number => |n| blk: {
             if (std.math.isNan(n) or std.math.isInf(n)) break :blk ElzError.InvalidArgument;
             if (@floor(n) == n) break :blk Value{ .number = n + 0.0 };
-            const r = try dyadicFromFloat(n);
-            break :blk Value{ .number = @floatFromInt(r.n) };
+            var r = try bigRatFromFloat(env.allocator, n);
+            defer r.deinit();
+            const nv = try bigint.toValue(env.allocator, &r.n);
+            break :blk Value{ .number = nv.asFloat().? };
         },
         else => ElzError.InvalidArgument,
     };
 }
 
-pub fn denominator_fn(_: *interpreter.Interpreter, _: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
+pub fn denominator_fn(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 1) return ElzError.WrongArgumentCount;
     const v = args.items[0];
     return switch (v) {
         .exact_integer, .bigint => Value{ .exact_integer = 1 },
-        .rational => |r| Value{ .exact_integer = r.denominator },
+        .rational => |r| r.denominator,
         .number => |n| blk: {
             if (std.math.isNan(n) or std.math.isInf(n)) break :blk ElzError.InvalidArgument;
             if (@floor(n) == n) break :blk Value{ .number = 1.0 };
-            const r = try dyadicFromFloat(n);
-            break :blk Value{ .number = @floatFromInt(r.d) };
+            var r = try bigRatFromFloat(env.allocator, n);
+            defer r.deinit();
+            const dv = try bigint.toValue(env.allocator, &r.d);
+            break :blk Value{ .number = dv.asFloat().? };
         },
         else => ElzError.InvalidArgument,
     };
 }
 
-/// Simplest rational in [x, y], assuming 0 < x < y.
-fn simplestPositive(x: Rat128, y: Rat128) ElzError!Rat128 {
-    const fx = ratFloor128(x);
-    const fy = ratFloor128(y);
-    if (fx.n == x.n and x.d == 1) return x;
-    if (fx.n == fy.n) {
-        const inner = try simplestPositive(
-            try ratRecip128(try ratSub128(y, fy)),
-            try ratRecip128(try ratSub128(x, fx)),
-        );
-        return ratAdd128(fx, try ratRecip128(inner));
+/// Simplest rational in [x_in, y_in], assuming 0 < x_in < y_in.
+fn simplestPositive(alloc: std.mem.Allocator, x_in: *const BigRat, y_in: *const BigRat) ElzError!BigRat {
+    var x = try x_in.clone();
+    defer x.deinit();
+    var y = try y_in.clone();
+    defer y.deinit();
+
+    var coeffs: std.ArrayListUnmanaged(bigint.Managed) = .empty;
+    defer {
+        for (coeffs.items) |*c| c.deinit();
+        coeffs.deinit(alloc);
     }
-    return .{ .n = fx.n + 1, .d = 1 };
+
+    var res: BigRat = undefined;
+    while (true) {
+        var fx = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer fx.deinit();
+        var rx = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer rx.deinit();
+        fx.divFloor(&rx, &x.n, &x.d) catch return ElzError.OutOfMemory;
+
+        var fy = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer fy.deinit();
+        var ry = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer ry.deinit();
+        fy.divFloor(&ry, &y.n, &y.d) catch return ElzError.OutOfMemory;
+
+        if (rx.eqlZero()) {
+            res = .{
+                .n = fx.clone() catch return ElzError.OutOfMemory,
+                .d = bigint.Managed.initSet(alloc, 1) catch return ElzError.OutOfMemory,
+            };
+            break;
+        }
+        if (fx.order(fy) == .eq) {
+            // Next step: (y.d / ry, x.d / rx).
+            const c = fx.clone() catch return ElzError.OutOfMemory;
+            coeffs.append(alloc, c) catch return ElzError.OutOfMemory;
+            const nx = BigRat{
+                .n = y.d.clone() catch return ElzError.OutOfMemory,
+                .d = ry.clone() catch return ElzError.OutOfMemory,
+            };
+            const ny = BigRat{
+                .n = x.d.clone() catch return ElzError.OutOfMemory,
+                .d = rx.clone() catch return ElzError.OutOfMemory,
+            };
+            x.deinit();
+            y.deinit();
+            x = nx;
+            y = ny;
+            continue;
+        }
+        var one = bigint.Managed.initSet(alloc, 1) catch return ElzError.OutOfMemory;
+        defer one.deinit();
+        var next_n = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        errdefer next_n.deinit();
+        next_n.add(&fx, &one) catch return ElzError.OutOfMemory;
+        res = .{
+            .n = next_n,
+            .d = bigint.Managed.initSet(alloc, 1) catch return ElzError.OutOfMemory,
+        };
+        break;
+    }
+
+    var i = coeffs.items.len;
+    while (i > 0) {
+        i -= 1;
+        // res = coeffs[i] + 1/res = (coeffs[i] * res.n + res.d) / res.n
+        var prod = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer prod.deinit();
+        prod.mul(&coeffs.items[i], &res.n) catch return ElzError.OutOfMemory;
+        var new_n = bigint.Managed.init(alloc) catch return ElzError.OutOfMemory;
+        errdefer new_n.deinit();
+        new_n.add(&prod, &res.d) catch return ElzError.OutOfMemory;
+        const new_d = res.n;
+        res.d.deinit();
+        res = .{ .n = new_n, .d = new_d };
+    }
+    return bigRatNorm(alloc, &res.n, &res.d);
 }
 
-fn simplestRational(lo: Rat128, hi: Rat128) ElzError!Rat128 {
-    if (ratLt128(hi, lo)) return simplestRational(hi, lo);
-    if (!ratLt128(lo, hi)) return lo;
-    const zero = Rat128{ .n = 0, .d = 1 };
-    if (ratLt128(zero, lo)) return simplestPositive(lo, hi);
-    if (ratLt128(hi, zero)) {
-        const r = try simplestPositive(.{ .n = -hi.n, .d = hi.d }, .{ .n = -lo.n, .d = lo.d });
-        return .{ .n = -r.n, .d = r.d };
+fn simplestRational(alloc: std.mem.Allocator, lo_in: *const BigRat, hi_in: *const BigRat) ElzError!BigRat {
+    var lo = try lo_in.clone();
+    defer lo.deinit();
+    var hi = try hi_in.clone();
+    defer hi.deinit();
+    if (try bigRatLt(alloc, &hi, &lo)) {
+        const tmp = lo;
+        lo = hi;
+        hi = tmp;
     }
-    return zero;
+    if (!try bigRatLt(alloc, &lo, &hi)) return lo.clone();
+    var zero = try BigRat.initSet(alloc, 0, 1);
+    defer zero.deinit();
+    if (try bigRatLt(alloc, &zero, &lo)) return simplestPositive(alloc, &lo, &hi);
+    if (try bigRatLt(alloc, &hi, &zero)) {
+        var n_hi = try hi.clone();
+        defer n_hi.deinit();
+        n_hi.n.negate();
+        var n_lo = try lo.clone();
+        defer n_lo.deinit();
+        n_lo.n.negate();
+        var r = try simplestPositive(alloc, &n_hi, &n_lo);
+        r.n.negate();
+        return r;
+    }
+    return BigRat.initSet(alloc, 0, 1);
 }
 
 pub fn rationalize_fn(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!Value {
     if (args.items.len != 2) return ElzError.WrongArgumentCount;
-    const x = try ratFromValue(args.items[0]);
-    const tol = try ratFromValue(args.items[1]);
-    const abs_tol = Rat128{ .n = if (tol.n < 0) -tol.n else tol.n, .d = tol.d };
-    const result = try simplestRational(try ratSub128(x, abs_tol), try ratAdd128(x, abs_tol));
+    const alloc = env.allocator;
+    var x = try bigRatFromValue(alloc, args.items[0]);
+    defer x.deinit();
+    var tol = try bigRatFromValue(alloc, args.items[1]);
+    defer tol.deinit();
+    tol.n.abs();
+    var lo = try bigRatSub(alloc, &x, &tol);
+    defer lo.deinit();
+    var hi = try bigRatAdd(alloc, &x, &tol);
+    defer hi.deinit();
+    var result = try simplestRational(alloc, &lo, &hi);
+    defer result.deinit();
     const inexact = args.items[0] == .number or args.items[1] == .number;
-    return ratToValue(result, inexact, env.allocator);
+    return bigRatToValue(alloc, &result, inexact);
 }
 
 // --- R7RS numeric names and predicates ---
@@ -1409,8 +1551,8 @@ test "math primitives" {
     try args.append(Value{ .exact_integer = 3 });
     result = try div(&interp_stub, env_stub, args, &fuel);
     try testing.expect(result == .rational);
-    try testing.expectEqual(@as(i64, 1), result.rational.numerator);
-    try testing.expectEqual(@as(i64, 3), result.rational.denominator);
+    try testing.expectEqual(@as(i64, 1), result.rational.numerator.exact_integer);
+    try testing.expectEqual(@as(i64, 3), result.rational.denominator.exact_integer);
     allocator.destroy(result.rational);
 
     // div by zero

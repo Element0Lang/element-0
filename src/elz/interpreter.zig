@@ -10,7 +10,9 @@ const vm = @import("./vm.zig");
 const filetime_unix_offset: i64 = 116444736000000000;
 
 pub fn currentTimeMs() i64 {
-    if (comptime builtin.os.tag == .windows) {
+    if (comptime builtin.os.tag == .freestanding) {
+        return 0;
+    } else if (comptime builtin.os.tag == .windows) {
         const filetime = std.os.windows.ntdll.RtlGetSystemTimePrecise();
         return @divFloor(filetime - filetime_unix_offset, 10_000);
     } else {
@@ -19,6 +21,17 @@ pub fn currentTimeMs() i64 {
         return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
     }
 }
+
+/// Optional host callbacks for freestanding/MCU targets or custom embedders.
+pub const Host = struct {
+    context: ?*anyopaque = null,
+    write: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
+    read_byte: ?*const fn (ctx: ?*anyopaque) ?u8 = null,
+    time_ms: ?*const fn (ctx: ?*anyopaque) i64 = null,
+    sleep_ms: ?*const fn (ctx: ?*anyopaque, ms: u64) void = null,
+};
+
+pub const IoType = if (builtin.os.tag == .freestanding) void else std.Io;
 
 /// `SandboxFlags` controls which built-in capabilities are available to the Elz scripting engine.
 /// Pass it to `Interpreter.init` to restrict I/O, math, or other feature groups.
@@ -42,6 +55,15 @@ pub const SandboxFlags = struct {
     time_limit_ms: ?u64 = null,
     /// Maximum managed heap size, including collector metadata.
     heap_limit_bytes: usize = 64 * 1024 * 1024,
+    /// Loads `src/stdlib/std.elz` during initialization when true. Disable on
+    /// constrained MCU heaps to run only the built-in primitives.
+    load_stdlib: bool = true,
+    /// Initial value stack slots per VM instance.
+    initial_vm_stack: usize = 1024,
+    /// Initial call frame slots per VM instance.
+    initial_vm_frames: usize = 128,
+    /// Optional host callbacks for console I/O and clock operations.
+    host: Host = .{},
 };
 
 /// Escape-continuation and dynamic-wind state.
@@ -67,6 +89,7 @@ pub const CpsState = struct {
 pub const HygieneAlias = struct {
     base: []const u8,
     def_scope_id: u64,
+    def_env: ?*core.Environment = null,
 };
 
 /// One call frame of a recorded backtrace.
@@ -150,6 +173,9 @@ pub const CompilerState = struct {
     module_cache: std.StringHashMapUnmanaged(*core.Module) = .empty,
     /// Source locations of parsed forms, keyed by pair pointer.
     source_locations: parser.FormLocations = .empty,
+    /// Built-in and standard library environment, used as the outer scope for
+    /// `root_env` and for isolated library environments.
+    base_env: ?*core.Environment = null,
 };
 
 /// State owned by the VM and the primitives that run on it.
@@ -198,7 +224,7 @@ pub const Interpreter = struct {
     /// Allocator used for environment bindings and the module cache.
     allocator: std.mem.Allocator,
     /// The I/O implementation used for file operations, sleeping, etc.
-    io: std.Io,
+    io: IoType,
     /// The root environment, containing all built-in functions and global variables.
     root_env: *core.Environment,
     /// The capabilities and limits this interpreter was created with.
@@ -287,26 +313,39 @@ pub const Interpreter = struct {
     pub fn init(flags: SandboxFlags) !Interpreter {
         const state = try gc.State.init(flags.heap_limit_bytes);
         errdefer state.deinit();
+        return initWithState(state, flags);
+    }
+
+    /// Initializes a new `Interpreter` backed entirely by a caller-owned buffer.
+    /// No OS allocator is used.
+    pub fn initInBuffer(buffer: []u8, flags: SandboxFlags) !Interpreter {
+        const state = try gc.State.initInBuffer(buffer);
+        errdefer state.deinit();
+        return initWithState(state, flags);
+    }
+
+    fn initWithState(state: *gc.State, flags: SandboxFlags) !Interpreter {
         const allocator = state.heap.allocator();
 
         var self: Interpreter = .{
             .allocator = allocator,
-            .io = std.Io.Threaded.global_single_threaded.io(),
+            .io = if (comptime builtin.os.tag == .freestanding) {} else std.Io.Threaded.global_single_threaded.io(),
             .root_env = undefined,
             .flags = flags,
             .gc_state = state,
         };
 
-        const root_env = try allocator.create(core.Environment);
-        root_env.* = .{
+        const base_env = try allocator.create(core.Environment);
+        base_env.* = .{
             .bindings = std.StringHashMap(core.Value).init(allocator),
             .outer = null,
             .allocator = allocator,
         };
-        try root_env.bindings.ensureTotalCapacity(8);
-        self.root_env = root_env;
+        try base_env.bindings.ensureTotalCapacity(8);
+        self.compiler.base_env = base_env;
+        self.root_env = base_env;
 
-        try root_env.set("nil", core.Value.nil);
+        try base_env.set("nil", core.Value.nil);
 
         if (flags.enable_math) {
             try env_setup.populate_math(&self);
@@ -335,22 +374,26 @@ pub const Interpreter = struct {
         try env_setup.populate_json(&self);
         try env_setup.populate_regex(&self);
 
-        const std_lib_source = @embedFile("../stdlib/std.elz");
-        var std_lib_forms = try parser.readAllTracked(std_lib_source, allocator, "<stdlib>", &self.compiler.source_locations);
-        defer std_lib_forms.deinit(allocator);
-        var forms_root: gc.Root = .{};
-        self.protect(&forms_root, &std_lib_forms);
-        defer forms_root.deinit();
+        if (flags.load_stdlib) {
+            const std_lib_source = @embedFile("../stdlib/std.elz");
+            var std_lib_forms = try parser.readAllTracked(std_lib_source, allocator, "<stdlib>", &self.compiler.source_locations);
+            defer std_lib_forms.deinit(allocator);
+            var forms_root: gc.Root = .{};
+            self.protect(&forms_root, &std_lib_forms);
+            defer forms_root.deinit();
 
-        if (std_lib_forms.items.len > 0) {
-            var fuel: u64 = std.math.maxInt(u64);
-            const proto = try @import("./compiler.zig").Compiler.compileTopLevel(allocator, &self, std_lib_forms.items, self.root_env, &fuel);
-            // Protos are GC-allocated and may be referenced by closures stored in the environment.
-            // Do NOT call proto.deinit() — the GC collects sub-protos when closures are released.
-            var machine = try @import("./vm.zig").VM.init(&self);
-            defer machine.deinit();
-            _ = try machine.runProto(proto, null);
+            if (std_lib_forms.items.len > 0) {
+                var fuel: u64 = std.math.maxInt(u64);
+                const proto = try @import("./compiler.zig").Compiler.compileTopLevel(allocator, &self, std_lib_forms.items, self.root_env, &fuel);
+                // Protos are GC-allocated and may be referenced by closures stored in the environment.
+                // Do NOT call proto.deinit() — the GC collects sub-protos when closures are released.
+                var machine = try @import("./vm.zig").VM.init(&self);
+                defer machine.deinit();
+                _ = try machine.runProto(proto, null);
+            }
         }
+
+        self.root_env = try core.Environment.init(allocator, base_env);
 
         return self;
     }
@@ -400,6 +443,9 @@ pub const Interpreter = struct {
         self.gc_state.paused += 1;
         defer self.gc_state.paused -= 1;
         if (path_val != .string) return core.ElzError.InvalidArgument;
+        if (comptime builtin.os.tag == .freestanding) {
+            return self.failWith(core.ElzError.PermissionDenied, "import: filesystem access is unavailable on freestanding targets");
+        }
         if (!self.flags.enable_filesystem) {
             return self.failWith(core.ElzError.PermissionDenied, "import: filesystem access is disabled");
         }
@@ -414,9 +460,12 @@ pub const Interpreter = struct {
         }
         defer self.endLoading(path_str);
 
-        const source_bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path_str, self.allocator, .limited(1024 * 1024)) catch {
-            return self.failWith(core.ElzError.InvalidArgument, "Failed to read module file.");
-        };
+        const source_bytes = if (comptime builtin.os.tag == .freestanding)
+            unreachable
+        else
+            std.Io.Dir.cwd().readFileAlloc(self.io, path_str, self.allocator, .limited(1024 * 1024)) catch {
+                return self.failWith(core.ElzError.InvalidArgument, "Failed to read module file.");
+            };
         defer self.allocator.free(source_bytes);
 
         var forms = @import("parser.zig").readAllTracked(source_bytes, self.allocator, try self.allocator.dupe(u8, path_str), &self.compiler.source_locations) catch {
@@ -478,14 +527,22 @@ pub const Interpreter = struct {
     /// Useful when the caller controls parsing (e.g., the REPL) and needs per-form
     /// error handling without going through `evalString`.
     pub fn evalForm(self: *Interpreter, form: *const core.Value, fuel: *u64) core.ElzError!core.Value {
+        return self.evalFormInEnv(form, self.root_env, fuel);
+    }
+
+    /// Compiles and executes a single pre-parsed Elz form in `env`.
+    pub fn evalFormInEnv(self: *Interpreter, form: *const core.Value, env: *core.Environment, fuel: *u64) core.ElzError!core.Value {
         var form_root: gc.Root = .{};
         self.protect(&form_root, form);
         defer form_root.deinit();
+        var env_root: gc.Root = .{};
+        self.protect(&env_root, &env);
+        defer env_root.deinit();
         self.gc_state.checkpoint(self);
         self.beginEval();
         defer self.endEval();
         const forms = [_]core.Value{form.*};
-        const proto = try compiler.Compiler.compileTopLevel(self.allocator, self, &forms, self.root_env, fuel);
+        const proto = try compiler.Compiler.compileTopLevel(self.allocator, self, &forms, env, fuel);
         // Protos are GC-allocated and may be referenced by closures stored in the environment.
         // Do NOT call proto.deinit() — the GC collects sub-protos when closures are released.
 
@@ -495,10 +552,17 @@ pub const Interpreter = struct {
         return wrapEvalResult(self, machine.runProto(proto, fuel));
     }
 
+    /// Returns the current time in milliseconds using the host callback when
+    /// provided, or the platform clock otherwise.
+    pub fn nowMs(self: *const Interpreter) i64 {
+        if (self.flags.host.time_ms) |f| return f(self.flags.host.context);
+        return currentTimeMs();
+    }
+
     /// Starts the time-limit clock for an outermost evaluation.
     fn beginEval(self: *Interpreter) void {
         if (self.budget.eval_depth == 0 and self.flags.time_limit_ms != null) {
-            self.budget.start_ms = currentTimeMs();
+            self.budget.start_ms = self.nowMs();
             self.budget.check_counter = 0;
         }
         self.budget.eval_depth += 1;
@@ -543,7 +607,7 @@ pub const Interpreter = struct {
             if (self.flags.time_limit_ms) |limit| {
                 // No eval window yet (e.g. the stdlib load during init): nothing to limit.
                 const start = self.budget.start_ms orelse return;
-                const elapsed = currentTimeMs() - start;
+                const elapsed = self.nowMs() - start;
                 if (elapsed >= 0 and @as(u64, @intCast(elapsed)) >= limit) return core.ElzError.TimeLimitExceeded;
             }
         }
@@ -566,7 +630,19 @@ pub const Interpreter = struct {
     pub fn currentInputPort(self: *Interpreter) !*core.Port {
         if (self.runtime.stdin_port) |p| return p;
         const port = try self.allocator.create(core.Port);
-        port.* = try core.Port.fromStandard(self.allocator, self.io, std.Io.File.stdin(), true, "<stdin>");
+        if (comptime builtin.os.tag == .freestanding) {
+            port.* = try core.Port.fromCallback(self.allocator, .{
+                .context = self.flags.host.context,
+                .read_byte = self.flags.host.read_byte,
+            }, true, "<stdin>");
+        } else if (self.flags.host.read_byte != null) {
+            port.* = try core.Port.fromCallback(self.allocator, .{
+                .context = self.flags.host.context,
+                .read_byte = self.flags.host.read_byte,
+            }, true, "<stdin>");
+        } else {
+            port.* = try core.Port.fromStandard(self.allocator, self.io, std.Io.File.stdin(), true, "<stdin>");
+        }
         self.runtime.stdin_port = port;
         return port;
     }
@@ -575,7 +651,19 @@ pub const Interpreter = struct {
     pub fn currentOutputPort(self: *Interpreter) !*core.Port {
         if (self.runtime.stdout_port) |p| return p;
         const port = try self.allocator.create(core.Port);
-        port.* = try core.Port.fromStandard(self.allocator, self.io, std.Io.File.stdout(), false, "<stdout>");
+        if (comptime builtin.os.tag == .freestanding) {
+            port.* = try core.Port.fromCallback(self.allocator, .{
+                .context = self.flags.host.context,
+                .write = self.flags.host.write,
+            }, false, "<stdout>");
+        } else if (self.flags.host.write != null) {
+            port.* = try core.Port.fromCallback(self.allocator, .{
+                .context = self.flags.host.context,
+                .write = self.flags.host.write,
+            }, false, "<stdout>");
+        } else {
+            port.* = try core.Port.fromStandard(self.allocator, self.io, std.Io.File.stdout(), false, "<stdout>");
+        }
         self.runtime.stdout_port = port;
         return port;
     }
@@ -584,7 +672,19 @@ pub const Interpreter = struct {
     pub fn currentErrorPort(self: *Interpreter) !*core.Port {
         if (self.runtime.stderr_port) |p| return p;
         const port = try self.allocator.create(core.Port);
-        port.* = try core.Port.fromStandard(self.allocator, self.io, std.Io.File.stderr(), false, "<stderr>");
+        if (comptime builtin.os.tag == .freestanding) {
+            port.* = try core.Port.fromCallback(self.allocator, .{
+                .context = self.flags.host.context,
+                .write = self.flags.host.write,
+            }, false, "<stderr>");
+        } else if (self.flags.host.write != null) {
+            port.* = try core.Port.fromCallback(self.allocator, .{
+                .context = self.flags.host.context,
+                .write = self.flags.host.write,
+            }, false, "<stderr>");
+        } else {
+            port.* = try core.Port.fromStandard(self.allocator, self.io, std.Io.File.stderr(), false, "<stderr>");
+        }
         self.runtime.stderr_port = port;
         return port;
     }

@@ -212,21 +212,25 @@ pub fn with_input_from_file(interp: *interpreter.Interpreter, env: *core.Environ
     const thunk = args.items[1];
     if (path_val != .string) return ElzError.InvalidArgument;
 
-    const new_port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
-    new_port.* = core.Port.openInput(env.allocator, interp.io, path_val.string.bytes) catch return ElzError.FileNotFound;
-    errdefer new_port.close();
-    try interp.gc_state.file_ports.append(std.heap.page_allocator, new_port);
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "with-input-from-file: filesystem access is unavailable on freestanding targets");
+    } else {
+        const new_port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
+        new_port.* = core.Port.openInput(env.allocator, interp.io, path_val.string.bytes) catch return ElzError.FileNotFound;
+        errdefer new_port.close();
+        try interp.gc_state.trackFilePort(new_port);
 
-    const saved = interp.runtime.stdin_port;
-    interp.runtime.stdin_port = new_port;
-    defer {
-        interp.runtime.stdin_port = saved;
-        new_port.close();
+        const saved = interp.runtime.stdin_port;
+        interp.runtime.stdin_port = new_port;
+        defer {
+            interp.runtime.stdin_port = saved;
+            new_port.close();
+        }
+
+        var thunk_args = core.ValueList.init(env.allocator);
+        defer thunk_args.deinit();
+        return vm_mod.callProc(interp, thunk, thunk_args, fuel);
     }
-
-    var thunk_args = core.ValueList.init(env.allocator);
-    defer thunk_args.deinit();
-    return vm_mod.callProc(interp, thunk, thunk_args, fuel);
 }
 
 /// `with_output_to_file` is the output counterpart to `with_input_from_file`. Display,
@@ -238,21 +242,25 @@ pub fn with_output_to_file(interp: *interpreter.Interpreter, env: *core.Environm
     const thunk = args.items[1];
     if (path_val != .string) return ElzError.InvalidArgument;
 
-    const new_port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
-    new_port.* = core.Port.openOutput(env.allocator, interp.io, path_val.string.bytes) catch return ElzError.FileNotWritable;
-    errdefer new_port.close();
-    try interp.gc_state.file_ports.append(std.heap.page_allocator, new_port);
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "with-output-to-file: filesystem access is unavailable on freestanding targets");
+    } else {
+        const new_port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
+        new_port.* = core.Port.openOutput(env.allocator, interp.io, path_val.string.bytes) catch return ElzError.FileNotWritable;
+        errdefer new_port.close();
+        try interp.gc_state.trackFilePort(new_port);
 
-    const saved = interp.runtime.stdout_port;
-    interp.runtime.stdout_port = new_port;
-    defer {
-        interp.runtime.stdout_port = saved;
-        new_port.close();
+        const saved = interp.runtime.stdout_port;
+        interp.runtime.stdout_port = new_port;
+        defer {
+            interp.runtime.stdout_port = saved;
+            new_port.close();
+        }
+
+        var thunk_args = core.ValueList.init(env.allocator);
+        defer thunk_args.deinit();
+        return vm_mod.callProc(interp, thunk, thunk_args, fuel);
     }
-
-    var thunk_args = core.ValueList.init(env.allocator);
-    defer thunk_args.deinit();
-    return vm_mod.callProc(interp, thunk, thunk_args, fuel);
 }
 
 /// `force` evaluates a delayed promise and memoizes the result. Subsequent calls return

@@ -17,6 +17,32 @@ fn writeCharRaw(c: u32, writer: anytype) !void {
     try writer.writeAll(buf[0..len]);
 }
 
+/// Writes a big integer in decimal without touching an OS allocator when it
+/// fits in a stack buffer.
+fn writeBigInt(b: *const core.BigInt, writer: anytype) !void {
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    if (@import("bigint.zig").toString(fba.allocator(), b, 10)) |text| {
+        return writer.writeAll(text);
+    } else |_| {}
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return error.WriteFailed;
+    } else {
+        const text = @import("bigint.zig").toString(std.heap.page_allocator, b, 10) catch return error.WriteFailed;
+        defer std.heap.page_allocator.free(text);
+        return writer.writeAll(text);
+    }
+}
+
+/// Writes an exact integer (`.exact_integer` or `.bigint`) in decimal.
+fn writeExactInt(v: Value, writer: anytype) !void {
+    switch (v) {
+        .exact_integer => |n| try writer.print("{d}", .{n}),
+        .bigint => |b| try writeBigInt(b, writer),
+        else => unreachable,
+    }
+}
+
 /// Writes an inexact real in its R7RS external representation. An inexact
 /// value always carries a decimal point or an exponent, so `1.0` never prints
 /// as `1` (which would read back as an exact integer), and the infinities and
@@ -121,12 +147,12 @@ fn writeWithDepth(value: Value, writer: anytype, depth: usize, mode: Mode) !void
         .eof => try writer.writeAll("#<eof>"),
         .number => |n| try writeFloat(n, writer),
         .exact_integer => |n| try writer.print("{d}", .{n}),
-        .bigint => |b| {
-            const text = @import("bigint.zig").toString(std.heap.page_allocator, b, 10) catch return error.WriteFailed;
-            defer std.heap.page_allocator.free(text);
-            try writer.writeAll(text);
+        .bigint => |b| try writeBigInt(b, writer),
+        .rational => |r| {
+            try writeExactInt(r.numerator, writer);
+            try writer.writeByte('/');
+            try writeExactInt(r.denominator, writer);
         },
-        .rational => |r| try writer.print("{d}/{d}", .{ r.numerator, r.denominator }),
         .complex => |c| {
             try writeFloat(c.real, writer);
             // The imaginary part always carries an explicit sign.

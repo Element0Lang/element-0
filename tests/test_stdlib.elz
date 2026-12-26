@@ -1097,9 +1097,152 @@
 (import (test lib1))
 (test-case "define-library exports a procedure" (= (lib-add 1 2) 102))
 (test-case "define-library exports a constant" (= lib-const 5))
+(test-case "define-library hides private definitions"
+  (try (begin (eval 'lib-secret) #f) (catch e #t)))
 (test-case "import of scheme base is accepted" (begin (import (scheme base)) #t))
 (test-case "import of unknown library raises"
   (try (begin (eval '(import (no such lib))) #f) (catch e #t)))
+
+(define lib-shared-name 'top-level)
+(define-library (test lib-state)
+  (export state-val bump-state! get-secret)
+  (import (scheme base))
+  (begin
+    (define lib-shared-name 'from-lib)
+    (define state-val 0)
+    (define (bump-state! n) (set! state-val (+ state-val n)) state-val)
+    (define (get-secret) lib-shared-name)))
+(import (test lib-state))
+(test-case "define-library does not overwrite same-named global" (eq? lib-shared-name 'top-level))
+(test-case "define-library keeps its own same-named binding" (eq? (get-secret) 'from-lib))
+(test-case "define-library exported binding reflects internal mutation"
+  (and (= state-val 0)
+       (= (bump-state! 5) 5)
+       (= state-val 5)
+       (= (bump-state! 3) 8)
+       (= state-val 8)))
+
+(define lib-only-top 777)
+(test-case "define-library cannot read unimported top-level global"
+  (try
+    (begin
+      (eval '(define-library (test lib-no-top)
+               (export bad)
+               (begin (define bad lib-only-top))))
+      #f)
+    (catch e #t)))
+(test-case "define-library cannot export unimported top-level global"
+  (try
+    (begin
+      (eval '(define-library (test lib-no-export-top)
+               (export lib-only-top)))
+      #f)
+    (catch e #t)))
+
+(define-library (test lib-a)
+  (export a-val)
+  (begin
+    (define secret 10)
+    (define a-val (+ secret 1))))
+(define-library (test lib-b)
+  (export b-val)
+  (begin
+    (define secret 20)
+    (define b-val (+ secret 2))))
+(import (test lib-a) (test lib-b))
+(test-case "separate libraries do not collide on private names"
+  (and (= a-val 11) (= b-val 22)))
+
+(define-library (test lib-base)
+  (export base-hidden-val)
+  (begin
+    (define base-hidden-val 41)))
+(define-library (test lib-reexport)
+  (export base-hidden-val reexport-plus-one list)
+  (import (scheme base) (test lib-base))
+  (begin
+    (define (reexport-plus-one) (+ base-hidden-val 1))))
+(test-case "transitive library import does not leak globally"
+  (try (begin (eval 'base-hidden-val) #f) (catch e #t)))
+(import (test lib-reexport))
+(test-case "define-library can re-export imported bindings"
+  (and (= base-hidden-val 41) (= (reexport-plus-one) 42) (equal? (list 1 2) '(1 2))))
+
+(define-library (test lib-syntax)
+  (export with-lib-count read-lib-count inc-via-helper)
+  (import (scheme base))
+  (begin
+    (define count 0)
+    (define (bump!) (set! count (+ count 1)) count)
+    (define-syntax helper-inc
+      (syntax-rules ()
+        ((_) (bump!))))
+    (define-syntax inc-via-helper
+      (syntax-rules ()
+        ((_) (helper-inc))))
+    (define-syntax read-lib-count
+      (syntax-rules ()
+        ((_) count)))
+    (define-syntax with-lib-count
+      (syntax-rules ()
+        ((_ x) (+ (bump!) x))))))
+(define count 999)
+(define (bump!) -1)
+(import (test lib-syntax))
+(test-case "exported syntax-rules uses private library bindings hygienically"
+  (and (= (with-lib-count 10) 11)
+       (= (inc-via-helper) 2)
+       (= (read-lib-count) 2)
+       (= count 999)
+       (= (bump!) -1)))
+(test-case "private helper macro does not leak globally"
+  (try (begin (eval '(helper-inc)) #f) (catch e #t)))
+
+(define-library (test lib-dmacro)
+  (export make-tagged)
+  (import (scheme base))
+  (begin
+    (define (tag-val) 'lib-tag)
+    (define-macro (private-dm x) `(list ',(tag-val) ,x))
+    (define-macro (make-tagged x) (list 'list (list 'quote (tag-val)) x))))
+(import (test lib-dmacro))
+(test-case "exported define-macro calls private library helper"
+  (equal? (make-tagged 5) '(lib-tag 5)))
+(test-case "private define-macro does not leak globally"
+  (try (begin (eval '(private-dm 5)) #f) (catch e #t)))
+
+(define-library (test lib-rec)
+  (export make-box box? box-get box-set!)
+  (import (scheme base))
+  (begin
+    (define-record-type <lib-box>
+      (make-box val)
+      box?
+      (val box-get box-set!))))
+(import (test lib-rec))
+(test-case "define-record-type inside library works via exports"
+  (let ((b (make-box 3)))
+    (and (box? b) (= (box-get b) 3) (begin (box-set! b 9) (= (box-get b) 9)))))
+(test-case "define-record-type descriptor stays private in library"
+  (try (begin (eval '<lib-box>) #f) (catch e #t)))
+
+(test-case "set! on inherited built-in inside library raises"
+  (try
+    (begin
+      (eval '(define-library (test lib-bad-set)
+               (export)
+               (begin (set! + (lambda (a b) 0)))))
+      #f)
+    (catch e (= (+ 2 3) 5))))
+
+(define-library (test lib-begin-import)
+  (export begin-imported-val)
+  (begin
+    (import (test lib-a))
+    (define begin-imported-val (+ a-val 1))))
+(import (test lib-begin-import))
+(test-case "import inside library begin stays local to library"
+  (= begin-imported-val 12))
 
 ;; --- Delimited continuations ---
 (test-case "reset without shift" (= (reset (+ 1 2)) 3))
@@ -1219,6 +1362,99 @@
   (eqv? (min 3 4.0) 3.0))
 (test-case "max of exact arguments stays exact"
   (eqv? (max 3 4) 4))
+
+;; --- Immutable literals ---
+(test-case "set-car! rejects a quoted pair"
+  (let ((p '(1 2 3)))
+    (and (try (begin (set-car! p 9) #f) (catch e #t))
+         (equal? p '(1 2 3)))))
+(test-case "set-cdr! rejects a quoted pair"
+  (let ((p '(1 2 3)))
+    (and (try (begin (set-cdr! p '()) #f) (catch e #t))
+         (equal? p '(1 2 3)))))
+(test-case "list-set! rejects a quoted list"
+  (let ((l '(1 2 3)))
+    (and (try (begin (list-set! l 1 9) #f) (catch e #t))
+         (equal? l '(1 2 3)))))
+(test-case "set-car! rejects a nested quoted pair"
+  (let ((l '(1 (2 3))))
+    (try (begin (set-car! (cadr l) 9) #f) (catch e #t))))
+
+(test-case "string-set! rejects a string literal"
+  (let ((s "abc"))
+    (and (try (begin (string-set! s 0 #\z) #f) (catch e #t))
+         (string=? s "abc"))))
+(test-case "string-fill! rejects a string literal"
+  (try (begin (string-fill! "abc" #\z) #f) (catch e #t)))
+(test-case "string-copy! rejects a string literal"
+  (try (begin (string-copy! "abc" 0 "x") #f) (catch e #t)))
+(test-case "string-copy! rejects zero-length copy into a string literal"
+  (try (begin (string-copy! "abc" 0 "") #f) (catch e #t)))
+(test-case "string-set! rejects a quoted string"
+  (try (begin (string-set! (car '("abc")) 0 #\z) #f) (catch e #t)))
+(test-case "string-set! rejects a string literal inside quasiquote"
+  (try (begin (string-set! (car `("abc" ,1)) 0 #\z) #f) (catch e #t)))
+
+(test-case "vector-set! rejects a vector literal"
+  (let ((v #(1 2 3)))
+    (and (try (begin (vector-set! v 0 9) #f) (catch e #t))
+         (equal? v #(1 2 3)))))
+(test-case "vector-fill! rejects a vector literal"
+  (try (begin (vector-fill! #(1 2 3) 9) #f) (catch e #t)))
+(test-case "vector-copy! rejects a vector literal"
+  (try (begin (vector-copy! #(1 2 3) 0 #(9)) #f) (catch e #t)))
+(test-case "vector-copy! rejects zero-length copy into a vector literal"
+  (try (begin (vector-copy! #(1 2 3) 0 #()) #f) (catch e #t)))
+(test-case "vector-set! rejects a quoted vector"
+  (try (begin (vector-set! '#(1 2 3) 0 9) #f) (catch e #t)))
+(test-case "vector-set! rejects a nested quoted vector"
+  (try (begin (vector-set! (cadr '(1 #(2 3))) 0 9) #f) (catch e #t)))
+
+(test-case "bytevector-u8-set! rejects a bytevector literal"
+  (let ((bv #u8(1 2 3)))
+    (and (try (begin (bytevector-u8-set! bv 0 9) #f) (catch e #t))
+         (equal? bv #u8(1 2 3)))))
+(test-case "bytevector-copy! rejects a bytevector literal"
+  (try (begin (bytevector-copy! #u8(1 2 3) 0 #u8(9)) #f) (catch e #t)))
+(test-case "bytevector-copy! rejects zero-length copy into a bytevector literal"
+  (try (begin (bytevector-copy! #u8(1 2 3) 0 #u8()) #f) (catch e #t)))
+(test-case "bytevector-u8-set! rejects a quoted bytevector"
+  (try (begin (bytevector-u8-set! '#u8(1 2 3) 0 9) #f) (catch e #t)))
+
+(test-case "cyclic quoted pair is immutable"
+  (let ((c '#0=(1 . #0#)))
+    (try (begin (set-car! c 2) #f) (catch e #t))))
+(test-case "cyclic quoted vector is immutable"
+  (let ((c '#0=#(#0#)))
+    (try (begin (vector-set! c 0 1) #f) (catch e #t))))
+
+(test-case "copies of literals are mutable"
+  (let ((l (list-copy '(1 2)))
+        (s (string-copy "ab"))
+        (v (vector-copy #(1 2)))
+        (bv (bytevector-copy #u8(1 2))))
+    (set-car! l 9)
+    (string-set! s 0 #\z)
+    (vector-set! v 0 9)
+    (bytevector-u8-set! bv 0 9)
+    (and (equal? l '(9 2))
+         (string=? s "zb")
+         (equal? v #(9 2))
+         (equal? bv #u8(9 2)))))
+
+(test-case "datums returned by read are mutable"
+  (let ((l (read (open-input-string "(1 2)")))
+        (s (read (open-input-string "\"ab\"")))
+        (v (read (open-input-string "#(1 2)")))
+        (bv (read (open-input-string "#u8(1 2)"))))
+    (set-car! l 9)
+    (string-set! s 0 #\z)
+    (vector-set! v 0 9)
+    (bytevector-u8-set! bv 0 9)
+    (and (equal? l '(9 2))
+         (string=? s "zb")
+         (equal? v #(9 2))
+         (equal? bv #u8(9 2)))))
 
 ;; --- sqrt and expt on exact arguments ---
 (test-case "sqrt of a negative number is imaginary"

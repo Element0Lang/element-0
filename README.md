@@ -10,7 +10,7 @@
 [![Examples](https://img.shields.io/badge/examples-view-507ec6?style=flat&labelColor=282c34&logo=zig)](https://github.com/Element0Lang/element-0/tree/main/examples)
 [![Docs](https://img.shields.io/badge/docs-read-507ec6?style=flat&labelColor=282c34&logo=read-the-docs)](https://Element0Lang.github.io/element-0/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-007ec6?label=license&style=flat&labelColor=282c34&logo=open-source-initiative)](https://github.com/Element0Lang/element-0/blob/main/LICENSE)
-[![Zig](https://img.shields.io/badge/zig-0.17.0-F7A41D?style=flat&labelColor=282c34&logo=zig)](https://ziglang.org/download/)
+[![Zig](https://img.shields.io/badge/zig-0.17-F7A41D?style=flat&labelColor=282c34&logo=zig)](https://ziglang.org/download/)
 [![Release](https://img.shields.io/github/release/Element0Lang/element-0.svg?label=release&style=flat&labelColor=282c34&logo=github)](https://github.com/Element0Lang/element-0/releases/latest)
 
 A small embeddable Lisp for the Zig ecosystem λ
@@ -32,12 +32,7 @@ The implementation is named Elz (pronounced "el-zee") and can be easily integrat
 * Easy to extend with Zig functions via the use of FFI or directly writing Element 0 code
 * A good tradeoff between performance and simplicity
 
-See the [ROADMAP.md](ROADMAP.md) for the list of implemented and planned features. The language follows R7RS-small;
-the vendored conformance suite (`make test-conformance`) shows the current coverage.
-
-> [!IMPORTANT]
-> This project is in early development, so bugs and breaking changes are expected.
-> Please use the [issue page](https://github.com/Element0Lang/element-0/issues) to report bugs or request features.
+See [ROADMAP.md](ROADMAP.md) for the list of implemented features.
 
 ---
 

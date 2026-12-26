@@ -54,8 +54,10 @@ pub const VM = struct {
 
     pub fn init(interp: *@import("interpreter.zig").Interpreter) !VM {
         const alloc = interp.allocator;
-        const stack = try alloc.alloc(Value, INITIAL_STACK_SIZE);
-        const frames = try alloc.alloc(CallFrame, INITIAL_FRAMES_SIZE);
+        const stack_cap = @max(@as(usize, 16), @min(STACK_SIZE, interp.flags.initial_vm_stack));
+        const frames_cap = @max(@as(usize, 8), @min(FRAMES_SIZE, interp.flags.initial_vm_frames));
+        const stack = try alloc.alloc(Value, stack_cap);
+        const frames = try alloc.alloc(CallFrame, frames_cap);
         return .{
             .interp = interp,
             .stack = stack,
@@ -282,10 +284,15 @@ pub const VM = struct {
                 defer self.interp.gc_state.paused -= 1;
                 const ffi_mod = @import("ffi.zig");
                 const prev = ffi_mod.active_interp;
+                const prev_fuel = ffi_mod.active_fuel;
                 ffi_mod.active_interp = self.interp;
+                ffi_mod.active_fuel = self.fuel;
                 defer ffi_mod.active_interp = prev;
-                const result = ff(self.interp.root_env, args) catch |err|
-                    return self.interp.failWith(ElzError.ForeignFunctionError, @errorName(err));
+                defer ffi_mod.active_fuel = prev_fuel;
+                const result = ff(self.interp.root_env, args) catch |err| switch (err) {
+                    ElzError.ExecutionBudgetExceeded, ElzError.TimeLimitExceeded => return @errorCast(err),
+                    else => return self.interp.failWith(ElzError.ForeignFunctionError, @errorName(err)),
+                };
                 try self.push(result);
             },
             .continuation => |cont| {
@@ -305,6 +312,19 @@ pub const VM = struct {
                     self.interp.runtime.cps.pending_value = v;
                     return ElzError.EscapeContinuationInvoked;
                 }
+                const caller_winders = self.interp.runtime.cps.winders;
+                if (cont.winders.len > 0) {
+                    var cont_root: gc.Root = .{};
+                    self.interp.protect(&cont_root, &cont);
+                    defer cont_root.deinit();
+                    var val_root: gc.Root = .{};
+                    self.interp.protect(&val_root, &v);
+                    defer val_root.deinit();
+                    var winders_root: gc.Root = .{};
+                    self.interp.protect(&winders_root, &caller_winders);
+                    defer winders_root.deinit();
+                    try enterSegmentWinders(self.interp, cont.winders, self.fuel);
+                }
                 const base = self.stack_top;
                 try self.ensureStack(base + cont.stack.len + 1);
                 try self.ensureFrames(self.frame_count + cont.frames.len);
@@ -312,6 +332,7 @@ pub const VM = struct {
                 self.prompts.append(self.interp.allocator, .{
                     .stack_base = base,
                     .boundary_frames = self.frame_count,
+                    .winders = caller_winders,
                 }) catch return ElzError.OutOfMemory;
                 @memcpy(self.stack[base .. base + cont.stack.len], cont.stack);
                 self.stack_top = base + cont.stack.len;
@@ -605,38 +626,83 @@ pub const VM = struct {
                 .load_global => {
                     const name_val = proto.constants.items[instr.bx];
                     if (name_val != .symbol) return ElzError.InvalidArgument;
-                    const val = self.interp.root_env.lookup(name_val.symbol) orelse blk: {
-                        // A hygiene-renamed identifier that never got a binding
-                        // of its own is a free reference to the original name,
-                        // possibly through several levels of renaming.
+                    const env = proto.env orelse self.interp.root_env;
+                    const val = env.lookup(name_val.symbol) orelse blk: {
+                        // A hygiene-renamed identifier may resolve in the macro's
+                        // defining library environment, or fall back to its base
+                        // name in the current environment.
                         var name = name_val.symbol;
+                        while (self.interp.compiler.hygiene_aliases.get(name)) |alias| {
+                            if (alias.def_env) |def_env| {
+                                if (def_env.lookup(alias.base)) |v| break :blk v;
+                            }
+                            name = alias.base;
+                            if (env.lookup(name)) |v| break :blk v;
+                        }
+                        name = name_val.symbol;
                         while (@import("macros.zig").hygieneBase(name)) |base| {
                             name = base;
-                            if (self.interp.root_env.lookup(name)) |v| break :blk v;
+                            if (env.lookup(name)) |v| break :blk v;
                         }
-                        break :blk self.interp.root_env.get(name_val.symbol) catch
-                            return self.interp.fail(ElzError.SymbolNotFound, "Symbol '{s}' not found.", .{name_val.symbol});
+                        return self.interp.fail(ElzError.SymbolNotFound, "Symbol '{s}' not found.", .{name_val.symbol});
                     };
                     try self.push(val);
                 },
                 .store_global => {
                     const name_val = proto.constants.items[instr.bx];
                     if (name_val != .symbol) return ElzError.InvalidArgument;
-                    // `set!` requires an existing binding: `update` reports
-                    // SymbolNotFound rather than quietly creating a global.
-                    var name = name_val.symbol;
-                    while (!self.interp.root_env.contains(name)) {
-                        name = @import("macros.zig").hygieneBase(name) orelse break;
+                    const env = proto.env orelse self.interp.root_env;
+                    const val = self.peek(0);
+                    // `set!` requires an existing binding. Inside a library,
+                    // inherited built-in bindings cannot be mutated.
+                    var updated = try env.updateLocal(name_val.symbol, val);
+                    var target = name_val.symbol;
+                    if (!updated) {
+                        var name = name_val.symbol;
+                        while (self.interp.compiler.hygiene_aliases.get(name)) |alias| {
+                            if (alias.def_env) |def_env| {
+                                if (try def_env.updateLocal(alias.base, val)) {
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            name = alias.base;
+                            target = name;
+                            if (try env.updateLocal(name, val)) {
+                                updated = true;
+                                break;
+                            }
+                        }
                     }
-                    if (!self.interp.root_env.contains(name)) name = name_val.symbol;
-                    self.interp.root_env.update(name, self.peek(0)) catch
-                        return self.interp.fail(ElzError.SymbolNotFound, "Cannot set! unbound symbol '{s}'.", .{name});
+                    if (!updated) {
+                        var name = name_val.symbol;
+                        while (@import("macros.zig").hygieneBase(name)) |base| {
+                            name = base;
+                            target = name;
+                            if (try env.updateLocal(name, val)) {
+                                updated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!updated) {
+                        if (env.contains(target)) {
+                            if (env == self.interp.root_env) {
+                                try env.set(target, val);
+                            } else {
+                                return self.interp.fail(ElzError.InvalidArgument, "Cannot set! imported binding '{s}'.", .{target});
+                            }
+                        } else {
+                            return self.interp.fail(ElzError.SymbolNotFound, "Cannot set! unbound symbol '{s}'.", .{name_val.symbol});
+                        }
+                    }
                 },
                 .define_global => {
                     const name_val = proto.constants.items[instr.bx];
                     if (name_val != .symbol) return ElzError.InvalidArgument;
+                    const env = proto.env orelse self.interp.root_env;
                     const val = self.pop();
-                    try self.interp.root_env.set(name_val.symbol, val);
+                    try env.set(name_val.symbol, val);
                     try self.push(.unspecified);
                 },
 
@@ -690,6 +756,7 @@ pub const VM = struct {
                     try self.prompts.append(self.interp.allocator, .{
                         .stack_base = self.stack_top,
                         .boundary_frames = self.frame_count,
+                        .winders = self.interp.runtime.cps.winders,
                     });
                     try self.push(thunk);
                     try self.callValue(thunk, 0, false);
@@ -702,6 +769,16 @@ pub const VM = struct {
                     }
                     const p = self.prompts.items[self.prompts.items.len - 1];
                     const alloc = self.interp.allocator;
+                    const target_winders = commonWinder(self.interp.runtime.cps.winders, p.winders);
+                    var captured_winders: std.ArrayListUnmanaged(core.Continuation.SavedWinder) = .empty;
+                    {
+                        var cur_w = self.interp.runtime.cps.winders;
+                        while (cur_w != target_winders) : (cur_w = cur_w.?.next) {
+                            const w = cur_w.?;
+                            captured_winders.append(alloc, .{ .before = w.before, .after = w.after }) catch return ElzError.OutOfMemory;
+                        }
+                        std.mem.reverse(core.Continuation.SavedWinder, captured_winders.items);
+                    }
                     // Remember which upvalues are open into the captured region,
                     // then close them so closures keep working while the
                     // segment is not on the stack. Reinstating re-opens them.
@@ -728,10 +805,23 @@ pub const VM = struct {
                         .stack = seg_stack,
                         .frames = seg_frames,
                         .upvals = captured.toOwnedSlice(alloc) catch return ElzError.OutOfMemory,
+                        .winders = captured_winders.toOwnedSlice(alloc) catch return ElzError.OutOfMemory,
                     };
                     // Unwind to the prompt; the prompt stays for the handler body.
                     self.stack_top = p.stack_base;
                     self.frame_count = p.boundary_frames;
+                    if (self.interp.runtime.cps.winders != target_winders) {
+                        var handler_root: gc.Root = .{};
+                        self.interp.protect(&handler_root, &handler);
+                        defer handler_root.deinit();
+                        var cont_root: gc.Root = .{};
+                        self.interp.protect(&cont_root, &cont);
+                        defer cont_root.deinit();
+                        var target_root: gc.Root = .{};
+                        self.interp.protect(&target_root, &target_winders);
+                        defer target_root.deinit();
+                        try leaveWinders(self.interp, target_winders, self.fuel);
+                    }
                     try self.push(handler);
                     try self.push(Value{ .continuation = cont });
                     try self.callValue(handler, 1, false);
@@ -943,7 +1033,8 @@ fn acquireVm(interp: *@import("interpreter.zig").Interpreter) ElzError!*VM {
 
 fn releaseVm(interp: *@import("interpreter.zig").Interpreter, machine: *VM) void {
     machine.reset();
-    if (interp.runtime.vm_pool.items.len >= VM_POOL_LIMIT) {
+    const limit: usize = if (interp.gc_state.heap.memory.len <= 512 * 1024) 1 else VM_POOL_LIMIT;
+    if (interp.runtime.vm_pool.items.len >= limit) {
         machine.deinit();
         interp.allocator.destroy(machine);
         return;
@@ -1007,10 +1098,15 @@ pub fn callProc(interp: *@import("interpreter.zig").Interpreter, proc: Value, ar
         .foreign_procedure => |ff| {
             const ffi_mod = @import("ffi.zig");
             const prev = ffi_mod.active_interp;
+            const prev_fuel = ffi_mod.active_fuel;
             ffi_mod.active_interp = interp;
+            ffi_mod.active_fuel = fuel;
             defer ffi_mod.active_interp = prev;
-            return ff(interp.root_env, args) catch |err|
-                return interp.failWith(ElzError.ForeignFunctionError, @errorName(err));
+            defer ffi_mod.active_fuel = prev_fuel;
+            return ff(interp.root_env, args) catch |err| switch (err) {
+                ElzError.ExecutionBudgetExceeded, ElzError.TimeLimitExceeded => return @errorCast(err),
+                else => return interp.failWith(ElzError.ForeignFunctionError, @errorName(err)),
+            };
         },
         else => {},
     }
@@ -1094,6 +1190,36 @@ fn commonWinder(a: ?*core.Winder, b: ?*core.Winder) ?*core.Winder {
     return x;
 }
 
+/// Pops dynamic-wind frames until `target` is innermost, running each `after`
+/// thunk in the dynamic environment just outside its own frame.
+fn leaveWinders(interp: *@import("interpreter.zig").Interpreter, target: ?*core.Winder, fuel: ?*u64) ElzError!void {
+    var no_args = core.ValueList.init(interp.allocator);
+    defer no_args.deinit();
+    while (interp.runtime.cps.winders != target) {
+        const w = interp.runtime.cps.winders.?;
+        interp.runtime.cps.winders = w.next;
+        _ = try callProc(interp, w.after, no_args, fuel);
+    }
+}
+
+/// Enters a delimited continuation's saved dynamic-wind frames outermost first.
+/// Each frame is allocated fresh and linked onto the caller's chain so
+/// multi-shot invocations stay independent.
+fn enterSegmentWinders(interp: *@import("interpreter.zig").Interpreter, saved: []const core.Continuation.SavedWinder, fuel: ?*u64) ElzError!void {
+    var no_args = core.ValueList.init(interp.allocator);
+    defer no_args.deinit();
+    for (saved) |sw| {
+        _ = try callProc(interp, sw.before, no_args, fuel);
+        const w = interp.allocator.create(core.Winder) catch return ElzError.OutOfMemory;
+        w.* = .{
+            .before = sw.before,
+            .after = sw.after,
+            .next = interp.runtime.cps.winders,
+        };
+        interp.runtime.cps.winders = w;
+    }
+}
+
 /// Moves the dynamic-wind state from the current chain to `target`: the
 /// `after` thunks of frames being left run innermost first, then the `before`
 /// thunks of frames being entered run outermost first, each in the dynamic
@@ -1102,11 +1228,7 @@ fn rewind(interp: *@import("interpreter.zig").Interpreter, target: ?*core.Winder
     const common = commonWinder(interp.runtime.cps.winders, target);
     var no_args = core.ValueList.init(interp.allocator);
     defer no_args.deinit();
-    while (interp.runtime.cps.winders != common) {
-        const w = interp.runtime.cps.winders.?;
-        interp.runtime.cps.winders = w.next;
-        _ = try callProc(interp, w.after, no_args, null);
-    }
+    try leaveWinders(interp, common, null);
     var entering: std.ArrayListUnmanaged(*core.Winder) = .empty;
     defer entering.deinit(interp.allocator);
     var cur = target;

@@ -219,6 +219,298 @@ pub fn toString(alloc: std.mem.Allocator, b: *const core.BigInt, base: u8) ElzEr
     return constOf(b).toStringAlloc(alloc, base, .lower) catch return ElzError.OutOfMemory;
 }
 
+/// Sign of an exact integer: -1, 0, or 1.
+pub fn sign(v: Value) i2 {
+    return switch (v) {
+        .exact_integer => |i| if (i > 0) 1 else if (i < 0) -1 else 0,
+        .bigint => |b| if (b.positive) 1 else -1,
+        else => unreachable,
+    };
+}
+
+pub fn isZero(v: Value) bool {
+    return switch (v) {
+        .exact_integer => |i| i == 0,
+        .bigint => false,
+        else => unreachable,
+    };
+}
+
+pub fn isPositive(v: Value) bool {
+    return switch (v) {
+        .exact_integer => |i| i > 0,
+        .bigint => |b| b.positive,
+        else => unreachable,
+    };
+}
+
+pub fn isNegative(v: Value) bool {
+    return switch (v) {
+        .exact_integer => |i| i < 0,
+        .bigint => |b| !b.positive,
+        else => unreachable,
+    };
+}
+
+pub fn isEven(v: Value) bool {
+    return switch (v) {
+        .exact_integer => |i| @mod(i, 2) == 0,
+        .bigint => |b| !isOdd(b),
+        else => unreachable,
+    };
+}
+
+const Top64 = struct {
+    bits: u64,
+    /// Bit position of the LSB of `bits` relative to the integer's value:
+    /// value ~= bits * 2^shift.
+    shift: i64,
+    positive: bool,
+};
+
+fn top64(c: Const) Top64 {
+    const limb_bits: usize = @bitSizeOf(Limb);
+    var idx = c.limbs.len;
+    while (idx > 0 and c.limbs[idx - 1] == 0) idx -= 1;
+    if (idx == 0) return .{ .bits = 0, .shift = 0, .positive = true };
+
+    const top_limb = c.limbs[idx - 1];
+    const top_len: usize = limb_bits - @clz(top_limb);
+    const total_bits: usize = (idx - 1) * limb_bits + top_len;
+
+    if (total_bits <= 64) {
+        var acc: u64 = 0;
+        var k = idx;
+        while (k > 0) {
+            k -= 1;
+            if (limb_bits < 64) acc <<= @intCast(limb_bits);
+            acc |= @as(u64, c.limbs[k]);
+        }
+        return .{ .bits = acc, .shift = 0, .positive = c.positive };
+    }
+
+    // More than 64 bits: take the top 64 bits starting from the top limb.
+    var acc: u64 = 0;
+    var bits_needed: usize = 64;
+    var k = idx;
+    var first = true;
+    while (k > 0 and bits_needed > 0) {
+        k -= 1;
+        const limb: u64 = @intCast(c.limbs[k]);
+        if (first) {
+            first = false;
+            if (top_len >= bits_needed) {
+                const drop = top_len - bits_needed;
+                acc = limb >> @intCast(drop);
+                bits_needed = 0;
+            } else {
+                acc = limb;
+                bits_needed -= top_len;
+            }
+        } else if (limb_bits <= bits_needed) {
+            if (comptime limb_bits < 64) {
+                acc = (acc << @intCast(limb_bits)) | limb;
+            } else {
+                unreachable;
+            }
+            bits_needed -= limb_bits;
+        } else {
+            const drop = limb_bits - bits_needed;
+            acc = (acc << @intCast(bits_needed)) | (limb >> @intCast(drop));
+            bits_needed = 0;
+        }
+    }
+    return .{ .bits = acc, .shift = @intCast(total_bits - 64), .positive = c.positive };
+}
+
+/// Converts the exact ratio `num / den` (with `den > 0`) to `f64` without
+/// overflowing to NaN when both components exceed the float range.
+pub fn ratioToF64(num: Value, den: Value) f64 {
+    if (num == .exact_integer and den == .exact_integer) {
+        return @as(f64, @floatFromInt(num.exact_integer)) / @as(f64, @floatFromInt(den.exact_integer));
+    }
+    var nbuf: [limbs_per_u64]Limb = undefined;
+    var dbuf: [limbs_per_u64]Limb = undefined;
+    const nt = top64(constFor(num, &nbuf));
+    const dt = top64(constFor(den, &dbuf));
+    if (nt.bits == 0) return 0.0;
+    const exp_diff: i64 = nt.shift - dt.shift;
+    if (exp_diff > 2048) return if (nt.positive == dt.positive) std.math.inf(f64) else -std.math.inf(f64);
+    if (exp_diff < -2048) return if (nt.positive == dt.positive) 0.0 else -0.0;
+    const mag = @as(f64, @floatFromInt(nt.bits)) / @as(f64, @floatFromInt(dt.bits));
+    const scaled = std.math.ldexp(mag, @intCast(exp_diff));
+    return if (nt.positive == dt.positive) scaled else -scaled;
+}
+
+/// Normalizes managed integers `num_in / den_in` into a canonical exact
+/// integer or heap-allocated `Rational` with a positive denominator.
+pub fn normalizeRationalManaged(alloc: std.mem.Allocator, num_in: *const Managed, den_in: *const Managed) ElzError!Value {
+    if (den_in.eqlZero()) return ElzError.DivisionByZero;
+    if (num_in.eqlZero()) return Value{ .exact_integer = 0 };
+
+    var num = num_in.clone() catch return ElzError.OutOfMemory;
+    defer num.deinit();
+    var den = den_in.clone() catch return ElzError.OutOfMemory;
+    defer den.deinit();
+
+    if (!den.isPositive()) {
+        num.negate();
+        den.negate();
+    }
+
+    var abs_num = num.clone() catch return ElzError.OutOfMemory;
+    defer abs_num.deinit();
+    abs_num.abs();
+
+    var g = Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer g.deinit();
+    g.gcd(&abs_num, &den) catch return ElzError.OutOfMemory;
+
+    const g_is_one = g.fits(i64) and (g.toInt(i64) catch 0) == 1;
+    if (!g_is_one) {
+        var rem = Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer rem.deinit();
+        var rn = Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer rn.deinit();
+        var rd = Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer rd.deinit();
+        rn.divTrunc(&rem, &num, &g) catch return ElzError.OutOfMemory;
+        rd.divTrunc(&rem, &den, &g) catch return ElzError.OutOfMemory;
+        num.swap(&rn);
+        den.swap(&rd);
+    }
+
+    const num_val = try toValue(alloc, &num);
+    if (den.fits(i64) and (den.toInt(i64) catch 0) == 1) return num_val;
+    const den_val = try toValue(alloc, &den);
+    const r = alloc.create(core.Rational) catch return ElzError.OutOfMemory;
+    r.* = .{ .numerator = num_val, .denominator = den_val };
+    return Value{ .rational = r };
+}
+
+/// Normalizes exact integer `Value`s `n / d`.
+pub fn normalizeRational(alloc: std.mem.Allocator, n: Value, d: Value) ElzError!Value {
+    var num = try fromValue(alloc, n);
+    defer num.deinit();
+    var den = try fromValue(alloc, d);
+    defer den.deinit();
+    return normalizeRationalManaged(alloc, &num, &den);
+}
+
+pub const RatOp = enum { add, sub, mul, div };
+
+/// Exact rational arithmetic on any mix of `exact_integer` and `bigint` parts.
+pub fn rationalArith(alloc: std.mem.Allocator, op: RatOp, an: Value, ad: Value, bn: Value, bd: Value) ElzError!Value {
+    if (op == .div and isZero(bn)) return ElzError.DivisionByZero;
+    var x_n = try fromValue(alloc, an);
+    defer x_n.deinit();
+    var x_d = try fromValue(alloc, ad);
+    defer x_d.deinit();
+    var y_n = try fromValue(alloc, bn);
+    defer y_n.deinit();
+    var y_d = try fromValue(alloc, bd);
+    defer y_d.deinit();
+
+    var num = Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer num.deinit();
+    var den = Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer den.deinit();
+
+    switch (op) {
+        .add, .sub => {
+            var t1 = Managed.init(alloc) catch return ElzError.OutOfMemory;
+            defer t1.deinit();
+            var t2 = Managed.init(alloc) catch return ElzError.OutOfMemory;
+            defer t2.deinit();
+            t1.mul(&x_n, &y_d) catch return ElzError.OutOfMemory;
+            t2.mul(&y_n, &x_d) catch return ElzError.OutOfMemory;
+            if (op == .add) {
+                num.add(&t1, &t2) catch return ElzError.OutOfMemory;
+            } else {
+                num.sub(&t1, &t2) catch return ElzError.OutOfMemory;
+            }
+            den.mul(&x_d, &y_d) catch return ElzError.OutOfMemory;
+        },
+        .mul => {
+            num.mul(&x_n, &y_n) catch return ElzError.OutOfMemory;
+            den.mul(&x_d, &y_d) catch return ElzError.OutOfMemory;
+        },
+        .div => {
+            num.mul(&x_n, &y_d) catch return ElzError.OutOfMemory;
+            den.mul(&x_d, &y_n) catch return ElzError.OutOfMemory;
+        },
+    }
+    return normalizeRationalManaged(alloc, &num, &den);
+}
+
+/// Exact comparison of two rationals `an / ad` and `bn / bd` (positive denominators).
+pub fn orderRational(alloc: std.mem.Allocator, an: Value, ad: Value, bn: Value, bd: Value) ElzError!std.math.Order {
+    const sa = sign(an);
+    const sb = sign(bn);
+    if (sa != sb) return std.math.order(sa, sb);
+    if (sa == 0) return .eq;
+
+    var x_n = try fromValue(alloc, an);
+    defer x_n.deinit();
+    var x_d = try fromValue(alloc, ad);
+    defer x_d.deinit();
+    var y_n = try fromValue(alloc, bn);
+    defer y_n.deinit();
+    var y_d = try fromValue(alloc, bd);
+    defer y_d.deinit();
+
+    var lhs = Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer lhs.deinit();
+    var rhs = Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer rhs.deinit();
+    lhs.mul(&x_n, &y_d) catch return ElzError.OutOfMemory;
+    rhs.mul(&y_n, &x_d) catch return ElzError.OutOfMemory;
+    return lhs.order(rhs);
+}
+
+/// Exact comparison of `num / den` (with `den > 0`) against a finite `f64`.
+pub fn cmpExactFloat(alloc: std.mem.Allocator, num: Value, den: Value, f: f64) ElzError!std.math.Order {
+    const sn = sign(num);
+    if (f == 0) return std.math.order(sn, 0);
+    if (sn <= 0 and f > 0) return .lt;
+    if (sn >= 0 and f < 0) return .gt;
+
+    const fr = std.math.frexp(@abs(f));
+    const mantissa: u64 = @intFromFloat(fr.significand * 9007199254740992.0); // 2^53
+    const exp: i32 = fr.exponent - 53;
+
+    var lhs = try fromValue(alloc, num);
+    defer lhs.deinit();
+    lhs.abs();
+
+    var d = try fromValue(alloc, den);
+    defer d.deinit();
+    var m = Managed.initSet(alloc, mantissa) catch return ElzError.OutOfMemory;
+    defer m.deinit();
+    var rhs = Managed.init(alloc) catch return ElzError.OutOfMemory;
+    defer rhs.deinit();
+    rhs.mul(&d, &m) catch return ElzError.OutOfMemory;
+
+    if (exp >= 0) {
+        var shifted = Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer shifted.deinit();
+        shifted.shiftLeft(&rhs, @intCast(exp)) catch return ElzError.OutOfMemory;
+        rhs.swap(&shifted);
+    } else {
+        var shifted = Managed.init(alloc) catch return ElzError.OutOfMemory;
+        defer shifted.deinit();
+        shifted.shiftLeft(&lhs, @intCast(-exp)) catch return ElzError.OutOfMemory;
+        lhs.swap(&shifted);
+    }
+
+    const mag_order = lhs.order(rhs);
+    return if (sn > 0) mag_order else switch (mag_order) {
+        .lt => .gt,
+        .gt => .lt,
+        .eq => .eq,
+    };
+}
+
 /// Decimal text of an exact integer of either representation.
 pub fn format(alloc: std.mem.Allocator, v: Value) ElzError![]u8 {
     return switch (v) {
@@ -244,4 +536,26 @@ test "bigint normalizes and prints" {
     try std.testing.expectEqual(std.math.Order.gt, order(big, Value{ .exact_integer = -5 }));
     const f = try fromIntegralFloat(a, 1e20);
     try std.testing.expectEqualStrings("100000000000000000000", try format(a, f));
+}
+
+test "bigint rational helpers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p2000 = try pow(a, Value{ .exact_integer = 2 }, 2000);
+    const p2000_p1 = try arith(a, .add, p2000, Value{ .exact_integer = 1 });
+    try std.testing.expectEqual(@as(f64, 1.0), ratioToF64(p2000, p2000_p1));
+    try std.testing.expectEqual(@as(f64, -1.0), ratioToF64(try negate(a, p2000), p2000_p1));
+
+    const r = try normalizeRational(a, p2000, p2000_p1);
+    try std.testing.expect(r == .rational);
+    try std.testing.expect(r.rational.numerator == .bigint);
+    try std.testing.expect(r.rational.denominator == .bigint);
+
+    const sum = try rationalArith(a, .add, Value{ .exact_integer = 1 }, p2000, Value{ .exact_integer = 1 }, p2000);
+    try std.testing.expect(sum == .rational);
+    try std.testing.expectEqual(std.math.Order.lt, try orderRational(a, p2000, p2000_p1, Value{ .exact_integer = 1 }, Value{ .exact_integer = 1 }));
+    try std.testing.expectEqual(std.math.Order.lt, try cmpExactFloat(a, p2000, p2000_p1, 1.0));
+    try std.testing.expectEqual(std.math.Order.gt, try cmpExactFloat(a, p2000_p1, p2000, 1.0));
 }

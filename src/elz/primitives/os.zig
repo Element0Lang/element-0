@@ -15,15 +15,19 @@ pub fn getenv(interp: *interpreter.Interpreter, env: *core.Environment, args: co
 
     const name = name_val.string.bytes;
 
-    const name_z = env.allocator.dupeSentinel(u8, name, 0) catch return ElzError.OutOfMemory;
-    defer env.allocator.free(name_z);
-
-    if (std.c.getenv(name_z.ptr)) |value_ptr| {
-        const value = std.mem.span(value_ptr);
-        const duped = env.allocator.dupe(u8, value) catch return ElzError.OutOfMemory;
-        return (try core.makeString(env.allocator, duped));
-    } else {
+    if (comptime builtin.os.tag == .freestanding) {
         return core.Value{ .boolean = false };
+    } else {
+        const name_z = env.allocator.dupeSentinel(u8, name, 0) catch return ElzError.OutOfMemory;
+        defer env.allocator.free(name_z);
+
+        if (std.c.getenv(name_z.ptr)) |value_ptr| {
+            const value = std.mem.span(value_ptr);
+            const duped = env.allocator.dupe(u8, value) catch return ElzError.OutOfMemory;
+            return (try core.makeString(env.allocator, duped));
+        } else {
+            return core.Value{ .boolean = false };
+        }
     }
 }
 
@@ -38,11 +42,15 @@ pub fn file_exists(interp: *interpreter.Interpreter, _: *core.Environment, args:
 
     const path = path_val.string.bytes;
 
-    const stat = std.Io.Dir.cwd().statFile(interp.io, path, .{});
-    if (stat) |_| {
-        return core.Value{ .boolean = true };
-    } else |_| {
+    if (comptime builtin.os.tag == .freestanding) {
         return core.Value{ .boolean = false };
+    } else {
+        const stat = std.Io.Dir.cwd().statFile(interp.io, path, .{});
+        if (stat) |_| {
+            return core.Value{ .boolean = true };
+        } else |_| {
+            return core.Value{ .boolean = false };
+        }
     }
 }
 
@@ -57,11 +65,15 @@ pub fn delete_file(interp: *interpreter.Interpreter, _: *core.Environment, args:
 
     const path = path_val.string.bytes;
 
-    std.Io.Dir.cwd().deleteFile(interp.io, path) catch |err| {
-        return interp.fail(ElzError.ForeignFunctionError, "Failed to delete file '{s}': {s}", .{ path, @errorName(err) });
-    };
+    if (comptime builtin.os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "delete-file: unavailable on freestanding targets");
+    } else {
+        std.Io.Dir.cwd().deleteFile(interp.io, path) catch |err| {
+            return interp.fail(ElzError.ForeignFunctionError, "Failed to delete file '{s}': {s}", .{ path, @errorName(err) });
+        };
 
-    return core.Value.unspecified;
+        return core.Value.unspecified;
+    }
 }
 
 /// `current_directory` returns the current working directory.
@@ -70,11 +82,15 @@ pub fn delete_file(interp: *interpreter.Interpreter, _: *core.Environment, args:
 pub fn current_directory(interp: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!core.Value {
     if (args.items.len != 0) return ElzError.WrongArgumentCount;
 
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.process.currentPath(interp.io, &buf) catch return ElzError.ForeignFunctionError;
+    if (comptime builtin.os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "current-directory: unavailable on freestanding targets");
+    } else {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = std.process.currentPath(interp.io, &buf) catch return ElzError.ForeignFunctionError;
 
-    const result = env.allocator.dupe(u8, buf[0..n]) catch return ElzError.OutOfMemory;
-    return (try core.makeString(env.allocator, result));
+        const result = env.allocator.dupe(u8, buf[0..n]) catch return ElzError.OutOfMemory;
+        return (try core.makeString(env.allocator, result));
+    }
 }
 
 /// `directory_list` returns a list of filenames in a directory.
@@ -88,33 +104,37 @@ pub fn directory_list(interp: *interpreter.Interpreter, env: *core.Environment, 
 
     const path = path_val.string.bytes;
 
-    var dir = std.Io.Dir.cwd().openDir(interp.io, path, .{ .iterate = true }) catch return ElzError.FileNotFound;
-    defer dir.close(interp.io);
-
-    // Build a list of filenames
-    var result: ?*core.Pair = null;
-    var last: ?*core.Pair = null;
-
-    var iter = dir.iterate();
-    while (iter.next(interp.io) catch return ElzError.ForeignFunctionError) |entry| {
-        const name = env.allocator.dupe(u8, entry.name) catch return ElzError.OutOfMemory;
-        const name_val = (try core.makeString(env.allocator, name));
-
-        const new_pair = env.allocator.create(core.Pair) catch return ElzError.OutOfMemory;
-        new_pair.* = .{ .car = name_val, .cdr = .nil };
-
-        if (last) |l| {
-            l.cdr = core.Value{ .pair = new_pair };
-        } else {
-            result = new_pair;
-        }
-        last = new_pair;
-    }
-
-    if (result) |r| {
-        return core.Value{ .pair = r };
+    if (comptime builtin.os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "directory-list: unavailable on freestanding targets");
     } else {
-        return core.Value.nil;
+        var dir = std.Io.Dir.cwd().openDir(interp.io, path, .{ .iterate = true }) catch return ElzError.FileNotFound;
+        defer dir.close(interp.io);
+
+        // Build a list of filenames
+        var result: ?*core.Pair = null;
+        var last: ?*core.Pair = null;
+
+        var iter = dir.iterate();
+        while (iter.next(interp.io) catch return ElzError.ForeignFunctionError) |entry| {
+            const name = env.allocator.dupe(u8, entry.name) catch return ElzError.OutOfMemory;
+            const name_val = (try core.makeString(env.allocator, name));
+
+            const new_pair = env.allocator.create(core.Pair) catch return ElzError.OutOfMemory;
+            new_pair.* = .{ .car = name_val, .cdr = .nil };
+
+            if (last) |l| {
+                l.cdr = core.Value{ .pair = new_pair };
+            } else {
+                result = new_pair;
+            }
+            last = new_pair;
+        }
+
+        if (result) |r| {
+            return core.Value{ .pair = r };
+        } else {
+            return core.Value.nil;
+        }
     }
 }
 
@@ -131,11 +151,15 @@ pub fn rename_file(interp: *interpreter.Interpreter, _: *core.Environment, args:
     const old_path = old_val.string.bytes;
     const new_path = new_val.string.bytes;
 
-    std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), new_path, interp.io) catch |err| {
-        return interp.fail(ElzError.ForeignFunctionError, "Failed to rename '{s}' to '{s}': {s}", .{ old_path, new_path, @errorName(err) });
-    };
+    if (comptime builtin.os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "rename-file: unavailable on freestanding targets");
+    } else {
+        std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), new_path, interp.io) catch |err| {
+            return interp.fail(ElzError.ForeignFunctionError, "Failed to rename '{s}' to '{s}': {s}", .{ old_path, new_path, @errorName(err) });
+        };
 
-    return core.Value.unspecified;
+        return core.Value.unspecified;
+    }
 }
 
 test "getenv returns value or false" {
@@ -206,27 +230,31 @@ test "directory_list returns list" {
 pub fn get_environment_variables(_: *interpreter.Interpreter, env: *core.Environment, args: core.ValueList, _: *u64) ElzError!core.Value {
     if (args.items.len != 0) return ElzError.WrongArgumentCount;
 
-    // The process environment block differs per OS (Windows keeps it in the
-    // PEB, POSIX exposes `environ`), so let the standard library read it.
-    const environ: std.process.Environ = if (comptime builtin.os.tag == .windows)
-        .{ .block = .global }
-    else
-        .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
-    var map = environ.createMap(env.allocator) catch return ElzError.OutOfMemory;
-    defer map.deinit();
+    if (comptime builtin.os.tag == .freestanding) {
+        return core.Value.nil;
+    } else {
+        // The process environment block differs per OS (Windows keeps it in the
+        // PEB, POSIX exposes `environ`), so let the standard library read it.
+        const environ: std.process.Environ = if (comptime builtin.os.tag == .windows)
+            .{ .block = .global }
+        else
+            .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+        var map = environ.createMap(env.allocator) catch return ElzError.OutOfMemory;
+        defer map.deinit();
 
-    var result: core.Value = .nil;
-    var it = map.iterator();
-    while (it.next()) |entry| {
-        const name = env.allocator.dupe(u8, entry.key_ptr.*) catch return ElzError.OutOfMemory;
-        const value = env.allocator.dupe(u8, entry.value_ptr.*) catch return ElzError.OutOfMemory;
-        const cell = env.allocator.create(core.Pair) catch return ElzError.OutOfMemory;
-        cell.* = .{ .car = (try core.makeString(env.allocator, name)), .cdr = (try core.makeString(env.allocator, value)) };
-        const link = env.allocator.create(core.Pair) catch return ElzError.OutOfMemory;
-        link.* = .{ .car = core.Value{ .pair = cell }, .cdr = result };
-        result = core.Value{ .pair = link };
+        var result: core.Value = .nil;
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            const name = env.allocator.dupe(u8, entry.key_ptr.*) catch return ElzError.OutOfMemory;
+            const value = env.allocator.dupe(u8, entry.value_ptr.*) catch return ElzError.OutOfMemory;
+            const cell = env.allocator.create(core.Pair) catch return ElzError.OutOfMemory;
+            cell.* = .{ .car = (try core.makeString(env.allocator, name)), .cdr = (try core.makeString(env.allocator, value)) };
+            const link = env.allocator.create(core.Pair) catch return ElzError.OutOfMemory;
+            link.* = .{ .car = core.Value{ .pair = cell }, .cdr = result };
+            result = core.Value{ .pair = link };
+        }
+        return result;
     }
-    return result;
 }
 
 /// `command_line` returns the process argument list as a list of strings.

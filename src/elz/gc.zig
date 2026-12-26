@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const mem = std.mem;
 const core = @import("core.zig");
 const Interpreter = @import("interpreter.zig").Interpreter;
@@ -22,10 +23,16 @@ pub const Root = struct {
     }
 };
 
+fn initialThreshold(heap_len: usize) usize {
+    const limit = heap_len - heap_len / 4;
+    return @min(limit, @max(@as(usize, 8 * 1024), @min(@as(usize, 1024 * 1024), heap_len / 2)));
+}
+
 /// Each interpreter owns one precise heap, including its marking worklist.
 pub const State = struct {
     heap: Heap,
     memory: []u8,
+    owns_backing: bool = true,
     roots: ?*Root = null,
     // Weak references keep file handles available for cleanup without retaining ports.
     file_ports: std.ArrayList(*core.Port) = .empty,
@@ -35,21 +42,62 @@ pub const State = struct {
     collect_every_instruction: bool = false,
 
     pub fn init(limit: usize) !*State {
-        const backing = std.heap.page_allocator;
-        const state = try backing.create(State);
-        errdefer backing.destroy(state);
-        const memory = try backing.alloc(u8, limit);
-        errdefer backing.free(memory);
-        state.* = .{ .heap = try Heap.init(memory), .memory = memory };
+        if (comptime builtin.os.tag == .freestanding) {
+            return error.OutOfMemory;
+        } else {
+            const backing = std.heap.page_allocator;
+            const state = try backing.create(State);
+            errdefer backing.destroy(state);
+            const memory = try backing.alloc(u8, limit);
+            errdefer backing.free(memory);
+            const heap = try Heap.init(memory);
+            state.* = .{
+                .heap = heap,
+                .memory = memory,
+                .owns_backing = true,
+                .next_collection = initialThreshold(heap.memory.len),
+            };
+            return state;
+        }
+    }
+
+    /// Initializes the GC state and managed heap inside a caller-owned buffer.
+    /// No OS allocator is touched.
+    pub fn initInBuffer(buffer: []u8) error{OutOfMemory}!*State {
+        const start = std.mem.alignForward(usize, @intFromPtr(buffer.ptr), @alignOf(State));
+        const end = @intFromPtr(buffer.ptr) + buffer.len;
+        if (start > end or end - start <= @sizeOf(State)) return error.OutOfMemory;
+        const state: *State = @ptrFromInt(start);
+        const heap_start = start + @sizeOf(State);
+        const heap_mem = @as([*]u8, @ptrFromInt(heap_start))[0 .. end - heap_start];
+        const heap = try Heap.init(heap_mem);
+        state.* = .{
+            .heap = heap,
+            .memory = heap_mem,
+            .owns_backing = false,
+            .next_collection = initialThreshold(heap.memory.len),
+        };
         return state;
+    }
+
+    pub fn trackFilePort(self: *State, port: *core.Port) error{OutOfMemory}!void {
+        if (comptime builtin.os.tag == .freestanding) {
+            return;
+        } else {
+            return self.file_ports.append(std.heap.page_allocator, port);
+        }
     }
 
     pub fn deinit(self: *State) void {
         std.debug.assert(self.roots == null);
         for (self.file_ports.items) |port| port.close();
-        self.file_ports.deinit(std.heap.page_allocator);
-        std.heap.page_allocator.free(self.memory);
-        std.heap.page_allocator.destroy(self);
+        if (comptime builtin.os.tag != .freestanding) {
+            self.file_ports.deinit(std.heap.page_allocator);
+            if (self.owns_backing) {
+                std.heap.page_allocator.free(self.memory);
+                std.heap.page_allocator.destroy(self);
+            }
+        }
     }
 
     pub fn protect(self: *State, root: *Root, ptr: anytype) void {
@@ -84,8 +132,9 @@ pub const State = struct {
             }
         }
         self.collections += 1;
+        const min_growth = @max(@as(usize, 4 * 1024), @min(@as(usize, 256 * 1024), self.heap.memory.len / 4));
         const threshold_limit = self.heap.memory.len - self.heap.memory.len / 4;
-        self.next_collection = @min(threshold_limit, @max(self.heap.bytes_used * 2, self.heap.bytes_used + 256 * 1024));
+        self.next_collection = @min(threshold_limit, @max(self.heap.bytes_used * 2, self.heap.bytes_used + min_growth));
     }
 
     pub fn checkpoint(self: *State, interp: *Interpreter) void {

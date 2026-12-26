@@ -13,7 +13,7 @@ defer interp.deinit();
 
 `Interpreter.init` takes a `SandboxFlags` value (see [Sandboxing](#sandboxing)), sets up the garbage collector, builds the global environment with every enabled primitive, and loads the standard library. Creating an interpreter is not free (the standard library is compiled on every `init`), so keep one per script context rather than one per evaluation.
 
-Each interpreter owns a precise, non-moving garbage collector on native and WASI targets.
+Each interpreter owns a precise, non-moving garbage collector on native, WASI, and freestanding targets.
 `Interpreter.deinit` closes owned file ports and releases its heap.
 Collection also closes file ports that are no longer reachable. Borrowed standard
 streams stay open. Close file ports explicitly when you need prompt cleanup. The default heap limit is 64 MiB, including
@@ -135,6 +135,8 @@ fn apply_twice(cb: elz.ffi.ElzCallback, x: elz.Value) !elz.Value {
 }
 ```
 
+Callbacks share the calling evaluation's instruction budget. Fuel exhaustion and time limits propagate through foreign calls as `ExecutionBudgetExceeded` and `TimeLimitExceeded`.
+
 Scripts can also receive opaque Zig pointers (`Value.opaque_pointer`) and hand them back unchanged, which is how a host exposes handles to its own objects.
 
 ## Sandboxing
@@ -160,7 +162,7 @@ Scripts run on the calling thread, and an `Interpreter` is not thread-safe. Use 
 
 ## Error Handling
 
-Every evaluation entry point returns `elz.ElzError!Value`. The error tag classifies the failure (`SymbolNotFound`, `InvalidArgument`, `WrongArgumentCount`, `DivisionByZero`, `UserError` for `raise` and `error`, `StackOverflow`, `ExecutionBudgetExceeded`, `TimeLimitExceeded`, and so on). The detail lives in `interp.last_error`, an `ErrorState` with these fields:
+Every evaluation entry point returns `elz.ElzError!Value`. The error tag classifies the failure (`SymbolNotFound`, `InvalidArgument`, `WrongArgumentCount`, `DivisionByZero`, `UserError` for `raise` and `error`, `StackOverflow`, `ExecutionBudgetExceeded`, `TimeLimitExceeded`, and so on). The detail is in `interp.last_error`, an `ErrorState` with these fields:
 
 - `message`: a human-readable message, when the failing operation supplied one.
 - `file` and `line`: the location of the failing form, when the source was read with location tracking (`parser.readAllTracked`, which `evalString` uses).
@@ -186,3 +188,27 @@ When the filesystem is enabled, scripts can `(load "file.elz")`, `(include "file
 ## The REPL as a Reference
 
 `src/main.zig` is a complete embedding. It keeps the interpreter on the Zig stack, protects its REPL state and parsed forms with explicit roots, captures `argv` for `command-line`, and runs a read-eval-print loop with `evalForm` and per-form error reporting. The programs in `examples/zig/` are smaller and show the FFI patterns above.
+
+## Freestanding and MCU Embedding
+
+On targets without an operating system or OS allocator, initialize the interpreter inside a caller-owned buffer with `Interpreter.initInBuffer` and supply console and clock callbacks through `elz.Host`.
+
+```zig
+var memory: [128 * 1024]u8 align(16) = undefined;
+var interp = try elz.Interpreter.initInBuffer(&memory, .{
+    .enable_filesystem = false,
+    .enable_process = false,
+    .load_stdlib = false,
+    .initial_vm_stack = 128,
+    .initial_vm_frames = 32,
+    .host = .{
+        .write = my_write,
+        .read_byte = my_read_byte,
+        .time_ms = my_time_ms,
+        .sleep_ms = my_sleep_ms,
+    },
+});
+defer interp.deinit();
+```
+
+Build the static library for Cortex-M33 with `make build-mcu`. See `tools/pico-interp` for a Pico 2 WH test harness.

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const errors = @import("errors.zig");
 pub const ElzError = errors.ElzError;
 const interpreter = @import("interpreter.zig");
@@ -164,6 +165,20 @@ pub const Environment = struct {
         }
         return ElzError.SymbolNotFound;
     }
+
+    /// Updates an existing binding in this environment only (without walking `outer`).
+    /// Returns true when the binding existed and was updated.
+    pub fn updateLocal(self: *Environment, name: []const u8, value: Value) ElzError!bool {
+        if (self.bindings.getEntry(name)) |entry| {
+            const owned = try own_value_slices(value, self.allocator);
+            switch (entry.value_ptr.*) {
+                .cell => |c| c.content = owned,
+                else => entry.value_ptr.* = owned,
+            }
+            return true;
+        }
+        return false;
+    }
 };
 
 /// A heap-allocated upvalue cell shared between a closure and the stack frame that owns the local.
@@ -228,10 +243,12 @@ pub const Escape = struct {
 };
 
 /// An active `reset` prompt: the stack height where the reset expression's
-/// value belongs and the frame count at the prompt.
+/// value belongs, the frame count at the prompt, and the dynamic-wind chain
+/// in effect when the prompt was installed.
 pub const Prompt = struct {
     stack_base: usize,
     boundary_frames: usize,
+    winders: ?*Winder = null,
 };
 
 /// A captured continuation. `shift` captures the value-stack and frame
@@ -247,6 +264,10 @@ pub const Continuation = struct {
     /// Reinstating re-opens them onto the new copy, so closures created inside
     /// the region and the resumed frames share one location.
     upvals: []CapturedUpvalue = &.{},
+    /// Dynamic-wind thunks captured inside a `shift` segment, stored
+    /// outermost first so reinstatement can push fresh winder nodes onto the
+    /// caller's chain.
+    winders: []SavedWinder = &.{},
     /// Present for a full continuation.
     full: ?Full = null,
 
@@ -254,6 +275,11 @@ pub const Continuation = struct {
         upvalue: *Upvalue,
         /// Stack slot relative to the captured region's base.
         offset: usize,
+    };
+
+    pub const SavedWinder = struct {
+        before: Value,
+        after: Value,
     };
 
     pub const Full = struct {
@@ -314,12 +340,13 @@ pub const SyntaxRulesMacro = struct {
 pub const PrimitiveFn = *const fn (interp: *interpreter.Interpreter, env: *Environment, args: ValueList, fuel: *u64) ElzError!Value;
 
 /// An exact rational number stored in canonical form (GCD-reduced, positive denominator).
+/// Both components are exact integers (`.exact_integer` or `.bigint`).
 pub const Rational = struct {
-    numerator: i64,
-    denominator: i64,
+    numerator: Value,
+    denominator: Value,
 
     pub fn toFloat(self: Rational) f64 {
-        return @as(f64, @floatFromInt(self.numerator)) / @as(f64, @floatFromInt(self.denominator));
+        return @import("bigint.zig").ratioToF64(self.numerator, self.denominator);
     }
 };
 
@@ -329,19 +356,25 @@ pub const Rational = struct {
 /// if d == 0.
 pub fn normalizeRational(n: i64, d: i64, allocator: std.mem.Allocator) ElzError!Value {
     if (d == 0) return ElzError.DivisionByZero;
+    const bigint = @import("bigint.zig");
     const g: i128 = @intCast(std.math.gcd(@abs(n), @abs(d)));
     const sign: i128 = if (d < 0) -1 else 1;
     const num_128 = sign * @divExact(@as(i128, n), g);
     const den_128 = sign * @divExact(@as(i128, d), g);
-    if (den_128 == 1) {
-        if (std.math.cast(i64, num_128)) |num| return Value{ .exact_integer = num };
-        return @import("bigint.zig").fromI128(allocator, num_128);
-    }
-    const num = std.math.cast(i64, num_128) orelse return ElzError.Overflow;
-    const den = std.math.cast(i64, den_128) orelse return ElzError.Overflow;
+    const num_val = try bigint.fromI128(allocator, num_128);
+    if (den_128 == 1) return num_val;
+    const den_val = try bigint.fromI128(allocator, den_128);
     const r = allocator.create(Rational) catch return ElzError.OutOfMemory;
-    r.* = .{ .numerator = num, .denominator = den };
+    r.* = .{ .numerator = num_val, .denominator = den_val };
     return Value{ .rational = r };
+}
+
+/// Normalizes a rational from exact integer `Value`s (`.exact_integer` or `.bigint`).
+pub fn normalizeRationalBig(n: Value, d: Value, allocator: std.mem.Allocator) ElzError!Value {
+    if (n == .exact_integer and d == .exact_integer) {
+        return normalizeRational(n.exact_integer, d.exact_integer, allocator);
+    }
+    return @import("bigint.zig").normalizeRational(allocator, n, d);
 }
 
 /// An arbitrary-precision exact integer. Only values that do not fit in an
@@ -361,6 +394,7 @@ pub const Complex = struct {
 /// A mutable fixed-size array of bytes.
 pub const Bytevector = struct {
     items: []u8,
+    immutable: bool = false,
 };
 
 /// A record type descriptor created by define-record-type. Type identity is
@@ -390,12 +424,14 @@ pub const Pair = struct {
     car: Value,
     /// The second element of the pair (the "contents of the decrement register").
     cdr: Value,
+    immutable: bool = false,
 };
 
 /// Represents a vector (mutable fixed-size array) in Element 0.
 pub const Vector = struct {
     /// The elements of the vector.
     items: []Value,
+    immutable: bool = false,
 };
 
 /// Represents a hash map (key-value store) in Element 0.
@@ -470,19 +506,32 @@ pub const Port = struct {
     pub const Kind = union(enum) {
         /// An OS file handle.
         file: FileKind,
+        /// A host-provided byte callback port (for freestanding/MCU targets or custom streams).
+        callback: CallbackKind,
         /// An input port reading from an immutable string.
         string_input: StringInputKind,
         /// An output port accumulating into a growable buffer.
         string_output: StringOutputKind,
     };
 
-    pub const FileKind = struct {
-        file: std.Io.File,
-        io: std.Io,
-        /// When true, `close` does not close the underlying file handle
-        /// (used for stdin/stdout which are shared with the host process).
-        persistent: bool = false,
+    pub const CallbackKind = struct {
+        context: ?*anyopaque = null,
+        read_byte: ?*const fn (ctx: ?*anyopaque) ?u8 = null,
+        write: ?*const fn (ctx: ?*anyopaque, bytes: []const u8) void = null,
     };
+
+    pub const FileKind = if (builtin.os.tag == .freestanding)
+        struct {
+            persistent: bool = false,
+        }
+    else
+        struct {
+            file: std.Io.File,
+            io: std.Io,
+            /// When true, `close` does not close the underlying file handle
+            /// (used for stdin/stdout which are shared with the host process).
+            persistent: bool = false,
+        };
 
     pub const StringInputKind = struct {
         source: []const u8,
@@ -495,36 +544,58 @@ pub const Port = struct {
         allocator: std.mem.Allocator,
     };
 
-    /// Wraps an already-open file as a port without taking ownership of the close.
-    pub fn fromStandard(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, is_input: bool, name: []const u8) !Port {
+    /// Wraps host byte callbacks as an input or output port.
+    pub fn fromCallback(allocator: std.mem.Allocator, cb: CallbackKind, is_input: bool, name: []const u8) !Port {
         return .{
-            .kind = .{ .file = .{ .file = file, .io = io, .persistent = true } },
+            .kind = .{ .callback = cb },
             .is_input = is_input,
             .is_open = true,
             .name = try allocator.dupe(u8, name),
         };
     }
 
-    pub fn openInput(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !Port {
-        const file = try std.Io.Dir.cwd().openFile(io, name, .{});
-        errdefer file.close(io);
-        return .{
-            .kind = .{ .file = .{ .file = file, .io = io } },
-            .is_input = true,
-            .is_open = true,
-            .name = try allocator.dupe(u8, name),
-        };
+    /// Wraps an already-open file as a port without taking ownership of the close.
+    pub fn fromStandard(allocator: std.mem.Allocator, io: if (builtin.os.tag == .freestanding) void else std.Io, file: if (builtin.os.tag == .freestanding) void else std.Io.File, is_input: bool, name: []const u8) !Port {
+        if (comptime builtin.os.tag == .freestanding) {
+            return error.Unsupported;
+        } else {
+            return .{
+                .kind = .{ .file = .{ .file = file, .io = io, .persistent = true } },
+                .is_input = is_input,
+                .is_open = true,
+                .name = try allocator.dupe(u8, name),
+            };
+        }
     }
 
-    pub fn openOutput(allocator: std.mem.Allocator, io: std.Io, name: []const u8) !Port {
-        const file = try std.Io.Dir.cwd().createFile(io, name, .{});
-        errdefer file.close(io);
-        return .{
-            .kind = .{ .file = .{ .file = file, .io = io } },
-            .is_input = false,
-            .is_open = true,
-            .name = try allocator.dupe(u8, name),
-        };
+    pub fn openInput(allocator: std.mem.Allocator, io: if (builtin.os.tag == .freestanding) void else std.Io, name: []const u8) !Port {
+        if (comptime builtin.os.tag == .freestanding) {
+            return error.Unsupported;
+        } else {
+            const file = try std.Io.Dir.cwd().openFile(io, name, .{});
+            errdefer file.close(io);
+            return .{
+                .kind = .{ .file = .{ .file = file, .io = io } },
+                .is_input = true,
+                .is_open = true,
+                .name = try allocator.dupe(u8, name),
+            };
+        }
+    }
+
+    pub fn openOutput(allocator: std.mem.Allocator, io: if (builtin.os.tag == .freestanding) void else std.Io, name: []const u8) !Port {
+        if (comptime builtin.os.tag == .freestanding) {
+            return error.Unsupported;
+        } else {
+            const file = try std.Io.Dir.cwd().createFile(io, name, .{});
+            errdefer file.close(io);
+            return .{
+                .kind = .{ .file = .{ .file = file, .io = io } },
+                .is_input = false,
+                .is_open = true,
+                .name = try allocator.dupe(u8, name),
+            };
+        }
     }
 
     /// Creates a string input port that reads from `source` (takes ownership of the slice).
@@ -559,7 +630,9 @@ pub const Port = struct {
         if (!self.is_open) return;
         switch (self.kind) {
             .file => |fk| {
-                if (!fk.persistent) fk.file.close(fk.io);
+                if (comptime builtin.os.tag != .freestanding) {
+                    if (!fk.persistent) fk.file.close(fk.io);
+                }
             },
             else => {},
         }
@@ -617,10 +690,18 @@ pub const Port = struct {
     fn readRawByte(self: *Port) !?u8 {
         switch (self.kind) {
             .file => |fk| {
-                var buf: [1]u8 = undefined;
-                const n = fk.file.readStreaming(fk.io, &.{&buf}) catch return null;
-                if (n == 0) return null;
-                return buf[0];
+                if (comptime builtin.os.tag == .freestanding) {
+                    return null;
+                } else {
+                    var buf: [1]u8 = undefined;
+                    const n = fk.file.readStreaming(fk.io, &.{&buf}) catch return null;
+                    if (n == 0) return null;
+                    return buf[0];
+                }
+            },
+            .callback => |cb| {
+                const reader = cb.read_byte orelse return null;
+                return reader(cb.context);
             },
             .string_input => |*sk| {
                 if (sk.pos >= sk.source.len) return null;
@@ -687,7 +768,16 @@ pub const Port = struct {
     pub fn writeString(self: *Port, str: []const u8) !void {
         if (self.is_input or !self.is_open) return error.InvalidPort;
         switch (self.kind) {
-            .file => |fk| try fk.file.writeStreamingAll(fk.io, str),
+            .file => |fk| {
+                if (comptime builtin.os.tag == .freestanding) {
+                    return error.InvalidPort;
+                } else {
+                    try fk.file.writeStreamingAll(fk.io, str);
+                }
+            },
+            .callback => |cb| {
+                if (cb.write) |writer| writer(cb.context, str);
+            },
             .string_output => |*sk| try sk.buffer.appendSlice(sk.allocator, str),
             .string_input => return error.InvalidPort,
         }
@@ -699,7 +789,40 @@ pub const Port = struct {
 /// in-place edit changes the encoded length.
 pub const MString = struct {
     bytes: []u8,
+    immutable: bool = false,
 };
+
+/// Recursively marks literal pairs, strings, vectors, and bytevectors as
+/// immutable. Iterates along pair spines and stops at already marked nodes,
+/// so cyclic and long quoted lists are safe.
+pub fn markImmutable(val: Value) void {
+    var cur = val;
+    while (true) {
+        switch (cur) {
+            .pair => |p| {
+                if (p.immutable) return;
+                p.immutable = true;
+                markImmutable(p.car);
+                cur = p.cdr;
+            },
+            .string => |s| {
+                s.immutable = true;
+                return;
+            },
+            .vector => |v| {
+                if (v.immutable) return;
+                v.immutable = true;
+                for (v.items) |item| markImmutable(item);
+                return;
+            },
+            .bytevector => |bv| {
+                bv.immutable = true;
+                return;
+            },
+            else => return,
+        }
+    }
+}
 
 /// Wraps `bytes` (already owned by `allocator`) as a string value.
 pub fn makeString(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Value {
@@ -859,7 +982,7 @@ pub const Value = union(enum) {
             .number => |n| n,
             .exact_integer => |n| @floatFromInt(n),
             .bigint => |b| @import("bigint.zig").toF64(b),
-            .rational => |r| @as(f64, @floatFromInt(r.numerator)) / @as(f64, @floatFromInt(r.denominator)),
+            .rational => |r| r.toFloat(),
             else => null,
         };
     }

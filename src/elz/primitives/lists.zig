@@ -337,6 +337,7 @@ pub fn set_car(interp: *interpreter.Interpreter, _: *core.Environment, args: cor
     if (args.items.len != 2) return ElzError.WrongArgumentCount;
     const p = args.items[0];
     if (p != .pair) return interp.fail(ElzError.InvalidArgument, "set-car!: expected a pair, got {s}", .{core.typeName(p)});
+    if (p.pair.immutable) return interp.failWith(ElzError.InvalidArgument, "set-car!: cannot mutate an immutable pair");
     p.pair.car = args.items[1];
     return Value.unspecified;
 }
@@ -354,6 +355,7 @@ pub fn list_set_bang(interp: *interpreter.Interpreter, _: *core.Environment, arg
         cur = cur.pair.cdr;
     }
     if (cur != .pair) return interp.fail(ElzError.InvalidArgument, "list-set!: expected a pair, got {s}", .{core.typeName(cur)});
+    if (cur.pair.immutable) return interp.failWith(ElzError.InvalidArgument, "list-set!: cannot mutate an immutable pair");
     cur.pair.car = args.items[2];
     return Value.unspecified;
 }
@@ -364,6 +366,7 @@ pub fn set_cdr(interp: *interpreter.Interpreter, _: *core.Environment, args: cor
     if (args.items.len != 2) return ElzError.WrongArgumentCount;
     const p = args.items[0];
     if (p != .pair) return interp.fail(ElzError.InvalidArgument, "set-cdr!: expected a pair, got {s}", .{core.typeName(p)});
+    if (p.pair.immutable) return interp.failWith(ElzError.InvalidArgument, "set-cdr!: cannot mutate an immutable pair");
     p.pair.cdr = args.items[1];
     return Value.unspecified;
 }

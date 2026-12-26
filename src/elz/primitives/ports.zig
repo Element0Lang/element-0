@@ -13,12 +13,16 @@ pub fn open_input_file(interp: *interpreter.Interpreter, env: *core.Environment,
     const filename_val = args.items[0];
     if (filename_val != .string) return interp.fail(ElzError.InvalidArgument, "open-input-file: expected a string, got {s}", .{core.typeName(filename_val)});
 
-    const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
-    port.* = core.Port.openInput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotFound;
-    errdefer port.close();
-    try interp.gc_state.file_ports.append(std.heap.page_allocator, port);
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "open-input-file: filesystem access is unavailable on freestanding targets");
+    } else {
+        const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
+        port.* = core.Port.openInput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotFound;
+        errdefer port.close();
+        try interp.gc_state.trackFilePort(port);
 
-    return Value{ .port = port };
+        return Value{ .port = port };
+    }
 }
 
 /// `open_output_file` opens a file for writing.
@@ -29,12 +33,16 @@ pub fn open_output_file(interp: *interpreter.Interpreter, env: *core.Environment
     const filename_val = args.items[0];
     if (filename_val != .string) return interp.fail(ElzError.InvalidArgument, "open-output-file: expected a string, got {s}", .{core.typeName(filename_val)});
 
-    const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
-    port.* = core.Port.openOutput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotWritable;
-    errdefer port.close();
-    try interp.gc_state.file_ports.append(std.heap.page_allocator, port);
+    if (comptime @import("builtin").os.tag == .freestanding) {
+        return interp.failWith(ElzError.PermissionDenied, "open-output-file: filesystem access is unavailable on freestanding targets");
+    } else {
+        const port = env.allocator.create(core.Port) catch return ElzError.OutOfMemory;
+        port.* = core.Port.openOutput(env.allocator, interp.io, filename_val.string.bytes) catch return ElzError.FileNotWritable;
+        errdefer port.close();
+        try interp.gc_state.trackFilePort(port);
 
-    return Value{ .port = port };
+        return Value{ .port = port };
+    }
 }
 
 /// `close_input_port` closes an input port.
@@ -225,6 +233,8 @@ fn slurp_one_datum(port: *core.Port, allocator: std.mem.Allocator) !?[]u8 {
     var seen_content = false;
     var in_string = false;
     var in_bars = false;
+    var expect_datum = false;
+    var datum_start: usize = 0;
 
     while (true) {
         const c_opt = port.readChar() catch null;
@@ -265,7 +275,7 @@ fn slurp_one_datum(port: *core.Port, allocator: std.mem.Allocator) !?[]u8 {
             continue;
         }
 
-        if (!seen_content) {
+        if (!seen_content or (depth == 0 and expect_datum)) {
             if (is_whitespace_byte(c)) continue;
             if (c == ';') {
                 while (true) {
@@ -308,12 +318,14 @@ fn slurp_one_datum(port: *core.Port, allocator: std.mem.Allocator) !?[]u8 {
                 const cc = port.readChar() catch null;
                 if (cc == null or cc.? == '\n') break;
             }
-            if (depth == 0 and seen_content) break;
+            if (depth == 0 and seen_content and !expect_datum) break;
             continue;
         }
 
+        if (depth == 0 and expect_datum) datum_start = buf.items.len;
         try buf.append(allocator, c);
         seen_content = true;
+        expect_datum = false;
 
         if (c == '#') {
             const nx = port.peekChar() catch null;
@@ -369,19 +381,33 @@ fn slurp_one_datum(port: *core.Port, allocator: std.mem.Allocator) !?[]u8 {
             if (depth <= 0) break;
             continue;
         }
-        if (c == '\'' or c == '`') continue;
+        if (c == '\'' or c == '`') {
+            expect_datum = true;
+            continue;
+        }
         if (c == ',') {
             if ((port.peekChar() catch null) == @as(?u8, '@')) {
                 _ = port.readChar() catch null;
                 try buf.append(allocator, '@');
             }
+            expect_datum = true;
             continue;
         }
 
         if (depth == 0) {
+            const token = buf.items[datum_start..];
+            if (c == '=' and token.len >= 3 and token[0] == '#') {
+                const is_label = for (token[1 .. token.len - 1]) |digit| {
+                    if (!std.ascii.isDigit(digit)) break false;
+                } else true;
+                if (is_label) {
+                    expect_datum = true;
+                    continue;
+                }
+            }
             const peek_opt = port.peekChar() catch null;
             if (peek_opt == null) break;
-            if (peek_opt.? == '(' and (std.mem.eql(u8, buf.items, "#") or std.mem.eql(u8, buf.items, "#u8"))) {
+            if (peek_opt.? == '(' and (std.mem.eql(u8, token, "#") or std.mem.eql(u8, token, "#u8"))) {
                 continue;
             }
             if (is_atom_delimiter(peek_opt.?)) break;

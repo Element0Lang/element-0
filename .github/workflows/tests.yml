@@ -7,6 +7,7 @@ on:
     - cron: '0 0 * * *'
   push:
     branches:
+      - main
       - develop
     tags:
       - 'v*'
@@ -29,26 +30,26 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            zig-url: https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
-            zig-dir: zig-x86_64-linux-0.17.0
+            zig-url: https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+            zig-dir: zig-x86_64-linux-0.17.1
           - os: macos-latest
-            zig-url: https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz
-            zig-dir: zig-aarch64-macos-0.17.0
+            zig-url: https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz
+            zig-dir: zig-aarch64-macos-0.17.1
           - os: windows-latest
-            zig-url: https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip
-            zig-dir: zig-x86_64-windows-0.17.0
+            zig-url: https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip
+            zig-dir: zig-x86_64-windows-0.17.1
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
-      - name: Install Zig 0.17.0 (Unix)
+      - name: Install Zig 0.17.1 (Unix)
         if: runner.os != 'Windows'
         run: |
           curl -sSfL ${{ matrix.zig-url }} | tar -xJ
           echo "$PWD/${{ matrix.zig-dir }}" >> "$GITHUB_PATH"
 
-      - name: Install Zig 0.17.0 (Windows)
+      - name: Install Zig 0.17.1 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -56,8 +57,25 @@ jobs:
           Expand-Archive zig.zip -DestinationPath .
           echo "$PWD\${{ matrix.zig-dir }}" | Out-File -Append -FilePath $env:GITHUB_PATH
 
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: zig fmt --check src examples tools
+
+      - name: Run all tests
+        if: runner.os == 'Linux'
+        run: zig build test-all --summary all
+
       - name: Run tests
+        if: runner.os != 'Linux'
         run: zig build test --summary all
+
+      - name: Run R7RS conformance suite
+        if: runner.os == 'Linux'
+        run: |
+          zig build
+          output=$(./zig-out/bin/elz-repl --file tests/r7rs_conformance.elz | tail -6)
+          echo "$output"
+          echo "$output" | grep -q "Failed: 0"
 
       - name: Build and run the wasm32-wasi examples
         if: runner.os == 'Linux'
@@ -66,3 +84,7 @@ jobs:
           for example in e1_ffi_pow e2_ffi_list_increment e3_ffi_sum_of_squares; do
             node --no-warnings tools/run_wasi.mjs "zig-out/wasm/bin/$example.wasm"
           done
+
+      - name: Build Cortex-M33 freestanding library
+        if: runner.os == 'Linux'
+        run: zig build -Dtarget=thumb-freestanding-eabi -Dcpu=cortex_m33 -Doptimize=ReleaseSmall --prefix zig-out/mcu

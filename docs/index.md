@@ -20,6 +20,7 @@ Elz is its implementation, a bytecode compiler and stack-based virtual machine w
 | `src/elz/compiler.zig` | Compiles forms to bytecode, expanding macros at compile time. |
 | `src/elz/macros.zig` | The `syntax-rules` matcher and hygienic expander. |
 | `src/elz/vm.zig` | Executes bytecode with call frames, upvalues, and prompts. |
+| `src/elz/gc.zig`, `src/elz/managed_heap.zig` | The precise, non-moving garbage collector and typed roots. |
 | `src/elz/primitives/` | The built-in procedures, grouped by category. |
 | `src/stdlib/std.elz` | The part of the standard library written in Element 0 itself. |
 | `src/lib.zig` | The public embedding API. |
@@ -31,9 +32,8 @@ Elz is its implementation, a bytecode compiler and stack-based virtual machine w
 - [Language Reference](language-reference.md): lexical syntax, special forms, macros, exceptions, continuations, libraries, and deviations from R7RS-small.
 - [Procedures](procedures.md): every built-in procedure, grouped by category.
 - [Embedding Guide](embedding.md): the interpreter lifecycle, exposing Zig functions, sandboxing, and error handling.
+- [Garbage Collection](garbage-collector.md): the managed heap, explicit roots, and freestanding MCU support.
 - [Examples](examples.md): the example scripts and Zig programs in the repository.
 - [Zig API Reference](zig-api/index.html): generated documentation of the Zig source.
 
-!!! note
-    Element 0 is in early development. Bugs and breaking changes are expected. Please report problems on the
-    [issue tracker](https://github.com/Element0Lang/element-0/issues).
+Report bugs or request features on the [issue tracker](https://github.com/Element0Lang/element-0/issues).

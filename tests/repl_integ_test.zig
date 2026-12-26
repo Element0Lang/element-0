@@ -387,3 +387,44 @@ test "--bench rejects a nonpositive timeout" {
     try testing.expect(r.status != 0);
     try expectContains(r.stderr, "timeout must be positive");
 }
+
+test "--bench-json prints structured JSON metrics on stderr" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try tmp.dir.writeFile(io, .{ .sub_path = "bench.elz", .data = "(+ 1 2)" });
+    const r = try runRepl(&.{ "--bench", "2", "--bench-json", "bench.elz" }, "", .{ .path = try tmpPath(&tmp, &path_buf) });
+    defer r.deinit();
+    try testing.expectEqual(@as(u8, 0), r.status);
+
+    const BenchResult = struct {
+        name: []const u8,
+        iters: usize,
+        best_ms: f64,
+        median_ms: f64,
+        p95_ms: f64,
+        worst_ms: f64,
+        gc_collections: usize,
+        heap_bytes_used: usize,
+    };
+
+    const trimmed = std.mem.trim(u8, r.stderr, " \t\r\n");
+    const parsed = try std.json.parseFromSlice(BenchResult, testing.allocator, trimmed, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("bench", parsed.value.name);
+    try testing.expectEqual(@as(usize, 2), parsed.value.iters);
+    try testing.expect(parsed.value.best_ms <= parsed.value.median_ms);
+    try testing.expect(parsed.value.median_ms <= parsed.value.worst_ms);
+    try testing.expect(parsed.value.heap_bytes_used > 0);
+}
+
+test "--bench-json exits nonzero without JSON on error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.elz", .data = "(/ 1 0)" });
+    const r = try runRepl(&.{ "--bench", "2", "--bench-json", "bad.elz" }, "", .{ .path = try tmpPath(&tmp, &path_buf) });
+    defer r.deinit();
+    try testing.expect(r.status != 0);
+    try expectNotContains(r.stderr, "median_ms");
+}

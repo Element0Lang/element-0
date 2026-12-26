@@ -43,16 +43,17 @@ fn writeJsonString(s: []const u8, w: *std.Io.Writer) !void {
 }
 
 /// Serializes a Value to JSON format and writes to the writer.
-fn serializeValue(value: Value, w: *std.Io.Writer) !void {
+fn serializeValue(allocator: std.mem.Allocator, value: Value, w: *std.Io.Writer) !void {
     var path: PathSet = .empty;
-    defer path.deinit(std.heap.page_allocator);
-    try serializeInner(value, w, &path);
+    defer path.deinit(allocator);
+    try serializeInner(allocator, value, w, &path, 0);
 }
 
-fn serializeInner(value: Value, w: *std.Io.Writer, path: *PathSet) !void {
+fn serializeInner(allocator: std.mem.Allocator, value: Value, w: *std.Io.Writer, path: *PathSet, depth: usize) !void {
+    if (depth > MAX_JSON_DEPTH) return error.OutOfMemory;
     const ptr_opt = containerPtr(value);
     if (ptr_opt) |ptr| {
-        const entry = try path.getOrPut(std.heap.page_allocator, ptr);
+        const entry = try path.getOrPut(allocator, ptr);
         if (entry.found_existing) return error.OutOfMemory; // cycle
     }
     defer if (ptr_opt) |ptr| {
@@ -69,11 +70,11 @@ fn serializeInner(value: Value, w: *std.Io.Writer, path: *PathSet) !void {
         },
         .exact_integer => |n| try w.print("{d}", .{n}),
         .bigint => |b| {
-            const text = @import("../bigint.zig").toString(std.heap.page_allocator, b, 10) catch return error.OutOfMemory;
-            defer std.heap.page_allocator.free(text);
+            const text = @import("../bigint.zig").toString(allocator, b, 10) catch return error.OutOfMemory;
+            defer allocator.free(text);
             try w.writeAll(text);
         },
-        .rational => |r| try w.print("{d}", .{@as(f64, @floatFromInt(r.numerator)) / @as(f64, @floatFromInt(r.denominator))}),
+        .rational => |r| try w.print("{d}", .{r.toFloat()}),
         .complex => return error.OutOfMemory,
         .string => |ms| try writeJsonString(ms.bytes, w),
         .boolean => |b| try w.writeAll(if (b) "true" else "false"),
@@ -84,27 +85,27 @@ fn serializeInner(value: Value, w: *std.Io.Writer, path: *PathSet) !void {
             var cdr_ptrs: std.ArrayListUnmanaged(usize) = .empty;
             defer {
                 for (cdr_ptrs.items) |p| _ = path.remove(p);
-                cdr_ptrs.deinit(std.heap.page_allocator);
+                cdr_ptrs.deinit(allocator);
             }
             var current: Value = value;
             var first = true;
             while (current == .pair) {
                 if (!first) try w.writeByte(',');
                 first = false;
-                try serializeInner(current.pair.car, w, path);
+                try serializeInner(allocator, current.pair.car, w, path, depth + 1);
                 current = current.pair.cdr;
                 // A cdr cycle never reaches the end of the list.
                 if (current == .pair) {
                     const cptr = @intFromPtr(current.pair);
                     if (path.contains(cptr)) return error.OutOfMemory;
-                    try path.put(std.heap.page_allocator, cptr, {});
-                    try cdr_ptrs.append(std.heap.page_allocator, cptr);
+                    try path.put(allocator, cptr, {});
+                    try cdr_ptrs.append(allocator, cptr);
                 }
             }
             // If improper list, serialize the cdr too
             if (current != .nil) {
                 if (!first) try w.writeByte(',');
-                try serializeInner(current, w, path);
+                try serializeInner(allocator, current, w, path, depth + 1);
             }
             try w.writeByte(']');
         },
@@ -112,7 +113,7 @@ fn serializeInner(value: Value, w: *std.Io.Writer, path: *PathSet) !void {
             try w.writeByte('[');
             for (v.items, 0..) |item, i| {
                 if (i > 0) try w.writeByte(',');
-                try serializeInner(item, w, path);
+                try serializeInner(allocator, item, w, path, depth + 1);
             }
             try w.writeByte(']');
         },
@@ -126,7 +127,7 @@ fn serializeInner(value: Value, w: *std.Io.Writer, path: *PathSet) !void {
                 // Key is always a string in Element 0 hash maps
                 try writeJsonString(entry.key_ptr.*, w);
                 try w.writeByte(':');
-                try serializeInner(entry.value_ptr.*, w, path);
+                try serializeInner(allocator, entry.value_ptr.*, w, path, depth + 1);
             }
             try w.writeByte('}');
         },
@@ -213,7 +214,7 @@ fn parseHex4(json: []const u8, at: usize) !u16 {
     return std.fmt.parseInt(u16, json[at .. at + 4], 16) catch return error.OutOfMemory;
 }
 
-/// Deepest nesting of arrays and objects accepted, so hostile input cannot
+/// Deepest nesting of arrays and objects handled, so hostile input cannot
 /// exhaust the native stack.
 const MAX_JSON_DEPTH: usize = 512;
 
@@ -268,7 +269,7 @@ fn parseJsonValueDepth(json: []const u8, start: usize, allocator: std.mem.Alloca
                 return .{ .value = Value.nil, .pos = i + 1 };
             }
 
-            while (i < json.len) {
+            while (true) {
                 const elem = try parseJsonValueDepth(json, i, allocator, depth + 1);
                 try elements.append(allocator, elem.value);
                 i = skipWhitespace(json, elem.pos);
@@ -306,7 +307,7 @@ fn parseJsonValueDepth(json: []const u8, start: usize, allocator: std.mem.Alloca
                 return .{ .value = Value{ .hash_map = hm }, .pos = i + 1 };
             }
 
-            while (i < json.len) {
+            while (true) {
                 i = skipWhitespace(json, i);
                 const key = try parseJsonString(json, i, allocator);
                 i = skipWhitespace(json, key.pos);
@@ -369,7 +370,7 @@ pub fn json_serialize(_: *interpreter.Interpreter, env: *core.Environment, args:
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
 
-    serializeValue(args.items[0], &aw.writer) catch return ElzError.InvalidArgument;
+    serializeValue(allocator, args.items[0], &aw.writer) catch return ElzError.InvalidArgument;
     return (try core.makeString(allocator, aw.toOwnedSlice() catch return ElzError.OutOfMemory));
 }
 

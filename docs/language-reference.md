@@ -34,6 +34,10 @@ Element 0 reads the full R7RS-small lexical syntax.
 * Symbols with unusual characters are written between pipes, as in
   `|two words|`, with the same escapes as strings.
 * `#(1 2 3)` is a vector literal and `#u8(1 2 3)` is a bytevector literal.
+* Quoted pairs, strings, vectors, and bytevectors, as well as self-evaluating
+  string, vector, and bytevector literals, are immutable. Mutating one raises
+  an error. Datums returned by `read` and objects created by constructors
+  remain mutable.
 * `'x`, `` `x ``, `,x`, and `,@x` abbreviate `quote`, `quasiquote`,
   `unquote`, and `unquote-splicing`.
 * Datum labels `#n=` and `#n#` write and read shared and cyclic structure.
@@ -256,8 +260,9 @@ shared. After `k` resumes the segment, the closure and the resumed code see
 the same variable, and a value assigned in one invocation of `k` is visible
 in the next.
 
-`dynamic-wind` before and after thunks do not re-fire when a captured
-segment is reinstated.
+`shift` runs the `after` thunks of `dynamic-wind` frames inside the enclosing
+`reset` before calling the handler, and reinstating a delimited continuation
+runs their `before` thunks (with `after` running again on exit).
 
 ## Libraries and Modules
 
@@ -276,10 +281,11 @@ segment is reinstated.
 ```
 
 `(import (name ...))` binds a registered library's exports. Names beginning
-with `scheme` or `elz` resolve to the built-in global environment. The
-library body is evaluated in the global environment, matching how file
-modules load; only the declared exports are bound by `import`, but internal
-definitions are not hidden from the global namespace.
+with `scheme` or `elz` resolve to the built-in global environment. Each
+library body runs in its own isolated environment backed by the built-in
+environment. Private definitions and library imports do not leak into the
+global namespace, and user top-level definitions are not visible inside a
+library unless imported.
 
 Elz's original module system is also available. `(import "path.elz")` is an
 expression returning a module object whose exports are read with
@@ -334,25 +340,13 @@ The vendored Chibi Scheme conformance suite passes all 977 checks; run it
 with `make test-conformance`. The remaining deviations are outside what the
 suite exercises.
 
-* Exact integers have arbitrary size, but rationals use 64-bit components.
-  A rational whose numerator or denominator would not fit, or a rational
-  combined with an integer that does not fit, raises `Overflow`.
 * A continuation does not survive the return of the native callback it was
   captured in, and `shift` does not capture across a native primitive such as
   `map`, as described above.
-* `dynamic-wind` before and after thunks do not re-fire when a delimited
-  (`shift`) segment is reinstated. Full continuations do wind and unwind.
 * A local variable that no closure captures reverts to its captured value
   when a continuation is re-entered, since the stack is copied. Variables
   that a closure captures, and globals, keep their latest values.
-* `define-library` evaluates its body in the global environment; private
-  definitions leak into the global namespace even though `import` binds
-  only the declared exports.
 * `string-ci=?` and the other case-insensitive comparisons compare full case
   foldings, but `char-upcase` and friends use the simple one-to-one
   mappings, as the report specifies. No locale-specific or final-sigma
   handling is applied.
-* Mutating a quoted literal is allowed rather than an error.
-* `exact-integer-sqrt`, `exact`, and `inexact` are complete, but
-  `rationalize` and `numerator` on inexact numbers work within the 64-bit
-  rational range only.

@@ -685,12 +685,14 @@
   (let* ((start (if (null? se) 0 (car se)))
          (end (if (or (null? se) (null? (cdr se))) (string-length from) (cadr se)))
          (chars (string->list (substring from start end))))
-    (let loop ((i at) (cs chars))
-      (if (null? cs)
-          (if #f #f)
-          (begin
-            (string-set! to i (car cs))
-            (loop (+ i 1) (cdr cs)))))))
+    (if (null? chars)
+        (string-fill! to #\a 0 0)
+        (let loop ((i at) (cs chars))
+          (if (null? cs)
+              (if #f #f)
+              (begin
+                (string-set! to i (car cs))
+                (loop (+ i 1) (cdr cs))))))))
 
 ;;; (vector-map proc vec1 vec2 ...)
 ;;;
@@ -726,12 +728,14 @@
   (let* ((start (if (null? se) 0 (car se)))
          (end (if (or (null? se) (null? (cdr se))) (vector-length from) (cadr se)))
          (elems (vector->list (vector-copy from start end))))
-    (let loop ((i at) (es elems))
-      (if (null? es)
-          (if #f #f)
-          (begin
-            (vector-set! to i (car es))
-            (loop (+ i 1) (cdr es)))))))
+    (if (null? elems)
+        (vector-fill! to #f 0 0)
+        (let loop ((i at) (es elems))
+          (if (null? es)
+              (if #f #f)
+              (begin
+                (vector-set! to i (car es))
+                (loop (+ i 1) (cdr es))))))))
 
 ;;; (vector-append vec ...)
 ;;;

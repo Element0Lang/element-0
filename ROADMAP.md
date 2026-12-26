@@ -68,7 +68,7 @@ exposes the standard interface to them.
 * Exact integers of arbitrary size
     * [x] Integer arithmetic, comparison, division, `gcd`, `lcm`, `expt`, and
       `exact-integer-sqrt` promote past the i64 range instead of overflowing
-    * [ ] Rationals with components outside the i64 range
+    * [x] Rationals with components outside the i64 range
 * Rational accessors
     * [x] `numerator`, `denominator`
     * [x] `rationalize`
@@ -166,8 +166,8 @@ This phase aligns existing machinery (`try`/`catch`, modules, `getenv`, and
     * [x] `environment` for `eval`, and `interaction-environment` (opaque markers;
       Elz has a single global environment)
     * [x] `define-library` surface syntax lowering to the existing module system
-      (body evaluates in the global environment like file modules; only declared
-      exports are bound by `import`)
+      (body evaluates in an isolated library environment backed by the built-in
+      environment; only declared exports are bound by `import`)
     * [x] `include`, `include-ci`
 * Writer
     * [x] `write` with datum labels for cyclic data (required by R7RS),
@@ -184,8 +184,8 @@ the capture point.
 * [x] Full `call/cc` (whole-run capture, multi-shot, winds and unwinds
   `dynamic-wind` frames on re-entry; `dynamic-wind` moved into `std.elz` so its
   body runs in the caller's VM run)
-* [ ] `dynamic-wind` integration with `shift` segments (before and after thunks
-  do not re-fire when a delimited segment is reinstated)
+* [x] `dynamic-wind` integration with `shift` segments (before and after thunks
+  run when a delimited segment is captured and reinstated)
 * [x] FFI boundary rule (prompts are per VM run, so a shift inside a nested
   native call raises instead of capturing across the boundary)
 * [x] Documentation of the continuation semantics and the native-frame rule (the
@@ -205,15 +205,18 @@ the capture point.
 * [x] Documentation: a language reference covering the lexical syntax, special forms,
   standard procedures, extensions, and deviations. The embedding API is covered
   by the embedding guide and the generated API documentation.
-* [ ] Performance: a benchmark suite tracked over time (see `benches/`).
+* [x] Performance: a benchmark suite tracked over time (`benches/`,
+  `tools/run_benches.py`, `--bench-json`, and CI history on the `bench-data`
+  branch in `.github/workflows/benches.yml`).
 * [x] WebAssembly: the library and examples build for `wasm32-wasi`, with an
   interpreter-owned precise collector and heap teardown.
-* [x] A precise garbage collector in Zig with a bounded heap on native and WASI
-  targets. Boehm is no longer a dependency.
+* [x] A precise garbage collector in Zig with a bounded heap on native, WASI, and freestanding targets. Boehm is no longer a dependency.
     * [x] Standalone fixed heap with typed allocation, explicit roots, manual
       mark-and-sweep collection, and a buffer allocator. See
       [Garbage Collection](docs/garbage-collector.md).
     * [x] Typed object tracing and root registration throughout the interpreter
     * [x] Automatic collection at VM boundaries and explicit native roots
     * [x] Boehm removal
-    * [ ] Full MCU interpreter support
+    * [x] Full MCU interpreter support (`Interpreter.initInBuffer`, `elz.Host`
+      callbacks, scaled GC thresholds, `make build-mcu`, and
+      `tools/pico-interp`)

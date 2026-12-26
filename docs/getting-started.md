@@ -4,16 +4,16 @@ This guide covers building the interpreter, using the REPL, running script files
 
 ## Prerequisites
 
-Building Elz needs Zig 0.17.0 and GNU Make. The garbage collector is written in Zig. The REPL links a C line editor, which Zig compiles itself.
+Building Elz needs Zig 0.17.1 and GNU Make. The garbage collector is written in Zig. The REPL links a C line editor, which Zig compiles itself.
 
 ```bash
 # Debian and Ubuntu
 sudo apt-get install make
 ```
 
-With Nix installed, `make shell` enters a development shell from `flake.nix` that provides Zig 0.17.0 and every other tool the Makefile uses, so nothing below needs installing by hand.
+With Nix installed, `make shell` enters a development shell from `flake.nix` that provides Zig 0.17.1 and every other tool the Makefile uses, so nothing below needs installing by hand.
 
-Zig is available from [ziglang.org/download](https://ziglang.org/download/). The Makefile looks for it at `~/.local/share/zig/0.17.0/zig` and falls back to `zig` on the `PATH`; override the location with `make ZIG=/path/to/zig <target>`.
+Zig is available from [ziglang.org/download](https://ziglang.org/download/). The Makefile looks for it at `~/.local/share/zig/0.17.1/zig` and falls back to `zig` on the `PATH`; override the location with `make ZIG=/path/to/zig <target>`.
 
 ## Build from Source
 
@@ -110,15 +110,21 @@ In form: (display (undefined-name 1))
 When the failure happens inside a procedure, a `Backtrace:` section lists the calls that led to it.
 
 `--bench N` runs the file N times and prints timing statistics. Each iteration has a
-10-second execution limit. Use `--bench-timeout-ms` to change that limit. A failed
-iteration reports the error and exits with a nonzero status without printing timings.
-`--verbose` prints what the program is doing.
+10-second execution limit. Use `--bench-timeout-ms` to change that limit.
+Pass `--bench-json` to print one JSON object per benchmark to stderr, including
+microsecond-precision timings in milliseconds, garbage collection counts, and
+heap usage. A failed iteration reports the error and exits with a nonzero status
+without printing timings. `--verbose` prints what the program is doing.
 
 `make bench` builds in ReleaseFast mode and runs the 12 benchmark programs sequentially,
 three times each. The workloads are sized for a short local run. `BENCH_ITERS` changes
 the iteration count, and `BENCH` selects one program. Earley now parses eight tokens,
 Nboyer uses size zero, and Tak and Nqueens repeat their work 50 times. Timings for
 these workloads cannot be compared directly with the previous larger workloads.
+`make bench-report` runs `tools/run_benches.py` to write a JSON report to
+`zig-out/bench-results.json`. Set `BENCH_BASELINE` to a previous report to check for
+regressions, and use `tools/run_benches.py --help` for Markdown summary, JSONL history,
+and GitHub Actions output options.
 `zig build benches` also defaults to three iterations; pass `-Doptimize=ReleaseFast`
 for timing measurements.
 

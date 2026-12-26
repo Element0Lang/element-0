@@ -30,6 +30,38 @@ fn currentTimeMs() i64 {
     }
 }
 
+fn currentTimeUs() i64 {
+    if (comptime is_windows) {
+        const filetime = std.os.windows.ntdll.RtlGetSystemTimePrecise();
+        return @divFloor(filetime - filetime_unix_offset, 10);
+    } else {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.MONOTONIC, &ts);
+        return @as(i64, ts.sec) * 1_000_000 + @divFloor(@as(i64, ts.nsec), 1_000);
+    }
+}
+
+fn writeJsonEscaped(writer: *std.Io.Writer, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0c => try writer.writeAll("\\f"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{c});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+}
+
 /// A buffered writer over stdout that is flushed when it goes out of scope.
 const Out = struct {
     buffer: [4096]u8 = undefined,
@@ -238,15 +270,24 @@ fn matchingNames(allocator: std.mem.Allocator, interp: *elz.Interpreter, prefix:
     var names = std.ArrayListUnmanaged([]const u8).empty;
     errdefer names.deinit(allocator);
 
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(allocator);
+
     for (elz.special_form_names) |name| {
-        if (std.mem.startsWith(u8, name, prefix)) try names.append(allocator, name);
+        if (std.mem.startsWith(u8, name, prefix) and !(try seen.getOrPut(allocator, name)).found_existing) {
+            try names.append(allocator, name);
+        }
     }
-    var it = interp.root_env.bindings.keyIterator();
-    while (it.next()) |key| {
-        const name = key.*;
-        if (!std.mem.startsWith(u8, name, prefix)) continue;
-        if (isHygieneAlias(name)) continue;
-        try names.append(allocator, name);
+    var cur_env: ?*const elz.core.Environment = interp.root_env;
+    while (cur_env) |env| : (cur_env = env.outer) {
+        var it = env.bindings.keyIterator();
+        while (it.next()) |key| {
+            const name = key.*;
+            if (!std.mem.startsWith(u8, name, prefix)) continue;
+            if (isHygieneAlias(name)) continue;
+            if ((try seen.getOrPut(allocator, name)).found_existing) continue;
+            try names.append(allocator, name);
+        }
     }
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -579,14 +620,17 @@ fn runRepl(interpreter: *elz.Interpreter, quiet: bool, load_rc: bool) !void {
 // Command line
 // ---------------------------------------------------------------------------
 
-fn runBench(source: []const u8, filename: []const u8, iters: usize, timeout_ms: u64, gpa: std.mem.Allocator) !void {
-    const times = try gpa.alloc(i64, iters);
-    defer gpa.free(times);
+fn runBench(source: []const u8, filename: []const u8, iters: usize, timeout_ms: u64, json_output: bool, gpa: std.mem.Allocator) !void {
+    const times_us = try gpa.alloc(i64, iters);
+    defer gpa.free(times_us);
 
-    for (times, 0..) |*t, iteration| {
+    var last_gc_collections: usize = 0;
+    var last_heap_bytes_used: usize = 0;
+
+    for (times_us, 0..) |*t, iteration| {
         var interp = try elz.Interpreter.init(.{ .time_limit_ms = timeout_ms });
         defer interp.deinit();
-        const start = currentTimeMs();
+        const start = currentTimeUs();
         var fuel: u64 = std.math.maxInt(u64);
         _ = interp.evalString(source, &fuel) catch |err| {
             var out: Out = undefined;
@@ -596,17 +640,45 @@ fn runBench(source: []const u8, filename: []const u8, iters: usize, timeout_ms: 
             try reportError(&interp, err, stdout);
             return err;
         };
-        t.* = currentTimeMs() - start;
+        t.* = @max(@as(i64, 0), currentTimeUs() - start);
+        last_gc_collections = interp.gc_state.collections;
+        last_heap_bytes_used = interp.gc_state.heap.bytes_used;
     }
 
-    std.mem.sort(i64, times, {}, std.sort.asc(i64));
-    const best = times[0];
-    const worst = times[times.len - 1];
-    const median = times[times.len / 2];
-    const p95 = times[@min(times.len - 1, times.len * 95 / 100)];
+    std.mem.sort(i64, times_us, {}, std.sort.asc(i64));
+    const best_us = times_us[0];
+    const worst_us = times_us[times_us.len - 1];
+    const median_us = times_us[times_us.len / 2];
+    const p95_us = times_us[@min(times_us.len - 1, times_us.len * 95 / 100)];
 
     const name = std.fs.path.stem(std.fs.path.basename(filename));
-    std.debug.print("{s}:  best {d}ms  median {d}ms  p95 {d}ms  worst {d}ms\n", .{ name, best, median, p95, worst });
+    if (json_output) {
+        var aw = std.Io.Writer.Allocating.init(gpa);
+        defer aw.deinit();
+        try aw.writer.writeAll("{\"name\":\"");
+        try writeJsonEscaped(&aw.writer, name);
+        try aw.writer.print(
+            "\",\"iters\":{d},\"best_ms\":{d:.3},\"median_ms\":{d:.3},\"p95_ms\":{d:.3},\"worst_ms\":{d:.3},\"gc_collections\":{d},\"heap_bytes_used\":{d}}}\n",
+            .{
+                iters,
+                @as(f64, @floatFromInt(best_us)) / 1000.0,
+                @as(f64, @floatFromInt(median_us)) / 1000.0,
+                @as(f64, @floatFromInt(p95_us)) / 1000.0,
+                @as(f64, @floatFromInt(worst_us)) / 1000.0,
+                last_gc_collections,
+                last_heap_bytes_used,
+            },
+        );
+        std.debug.print("{s}", .{aw.written()});
+    } else {
+        std.debug.print("{s}:  best {d}ms  median {d}ms  p95 {d}ms  worst {d}ms\n", .{
+            name,
+            @divTrunc(best_us, 1000),
+            @divTrunc(median_us, 1000),
+            @divTrunc(p95_us, 1000),
+            @divTrunc(worst_us, 1000),
+        });
+    }
 }
 
 fn rootExec(ctx: chilli.CommandContext) !void {
@@ -618,6 +690,7 @@ fn rootExec(ctx: chilli.CommandContext) !void {
     const no_rc = if (ctx.command.getFlagValue("no-rc")) |v| v.Bool else false;
     const bench_iters: i64 = if (ctx.command.getFlagValue("bench")) |v| v.Int else 0;
     const bench_timeout_ms: i64 = if (ctx.command.getFlagValue("bench-timeout-ms")) |v| v.Int else 10_000;
+    const bench_json = if (ctx.command.getFlagValue("bench-json")) |v| v.Bool else false;
     if (bench_iters < 0 or (bench_iters > 0 and bench_timeout_ms <= 0)) {
         std.debug.print("Benchmark iterations must be nonnegative and the timeout must be positive.\n", .{});
         return error.InvalidArgument;
@@ -654,7 +727,7 @@ fn rootExec(ctx: chilli.CommandContext) !void {
         if (bench_iters > 0) {
             var gpa: std.heap.DebugAllocator(.{}) = .init;
             defer _ = gpa.deinit();
-            try runBench(source, filename, @intCast(bench_iters), @intCast(bench_timeout_ms), gpa.allocator());
+            try runBench(source, filename, @intCast(bench_iters), @intCast(bench_timeout_ms), bench_json, gpa.allocator());
             return;
         }
 
@@ -799,6 +872,13 @@ pub fn main(init: std.process.Init.Minimal) anyerror!void {
         .description = "Maximum time per benchmark iteration in milliseconds (default 10000)",
         .type = .Int,
         .default_value = .{ .Int = 10_000 },
+    });
+
+    try root_cmd.addFlag(.{
+        .name = "bench-json",
+        .description = "Print benchmark results as JSON on stderr (use with --bench)",
+        .type = .Bool,
+        .default_value = .{ .Bool = false },
     });
 
     try root_cmd.run(init.args, interpreter_ptr);

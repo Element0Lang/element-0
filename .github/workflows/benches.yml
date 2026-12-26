@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   benchmarks:
@@ -27,12 +27,42 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install Zig 0.17.0
+      - name: Install Zig 0.17.1
         run: |
-          curl -sSfL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz | tar -xJ
-          echo "$PWD/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
+          curl -sSfL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz | tar -xJ
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Build elz-repl
+        run: zig build -Doptimize=ReleaseFast
 
       - name: Run benchmarks
-        run: zig build benches -Doptimize=ReleaseFast -Dbench-iters=1
+        run: >
+          python3 tools/run_benches.py
+          --iters 5
+          --output zig-out/bench-results.json
+          --gh-bench-output zig-out/gh-bench.json
+          --markdown-summary zig-out/bench-summary.md
+
+      - name: Publish job summary
+        run: cat zig-out/bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-results
+          path: zig-out/bench-results.json
+
+      - name: Store benchmark history
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          tool: customSmallerIsBetter
+          output-file-path: zig-out/gh-bench.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          gh-pages-branch: bench-data
+          benchmark-data-dir-path: dev/bench
+          auto-push: true
+          alert-threshold: '125%'
+          fail-on-alert: false

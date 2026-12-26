@@ -153,6 +153,76 @@
 (test-case "truncate-quotient -7 2" (= (truncate-quotient -7 2) -3))
 (test-case "truncate-remainder -7 2" (= (truncate-remainder -7 2) -1))
 
+;; --- Arbitrary-size rationals ---
+(test-case "big rational literal parses and reduces"
+  (let ((r 36893488147419103232/55340232221128654848))
+    (and (rational? r) (= r 2/3))))
+(test-case "big rational hex literal parses"
+  (let ((r #x10000000000000000/3))
+    (and (exact? r) (= (numerator r) (expt 2 64)) (= (denominator r) 3))))
+(test-case "exact decimal with large negative exponent"
+  (let ((r #e1e-40))
+    (and (exact? r) (rational? r) (= (numerator r) 1) (= (denominator r) (expt 10 40)))))
+(test-case "string->number and number->string on big rational with radix"
+  (let ((r (string->number "10000000000000000/3" 16)))
+    (and (equal? (number->string r 16) "10000000000000000/3")
+         (= (numerator r) (expt 2 64))
+         (= (denominator r) 3))))
+(test-case "big rational arithmetic promotes and cancels back to exact integer"
+  (let* ((d (expt 2 70))
+         (a (/ 1 d))
+         (b (/ (- d 1) d)))
+    (and (= (+ a b) 1)
+         (exact-integer? (+ a b))
+         (= (- 1 a) b)
+         (= (* a d) 1)
+         (= (/ a a) 1))))
+(test-case "big rational exact comparisons against bigint and float"
+  (let* ((n (expt 2 200))
+         (r (/ n (+ n 1)))
+         (r2 (/ (+ n 1) n)))
+    (and (< r 1)
+         (< r 1.0)
+         (> r2 1)
+         (> r2 1.0)
+         (= (inexact r) 1.0)
+         (= (inexact r2) 1.0))))
+(test-case "floor ceiling truncate round on big rational"
+  (let* ((k (expt 2 70))
+         (half (/ (+ (* 2 k) 1) 2))
+         (neg-half (- half))
+         (over-half (/ (+ (* 2 (+ k 1)) 1) 2)))
+    (and (= (floor half) k)
+         (= (ceiling half) (+ k 1))
+         (= (truncate neg-half) (- k))
+         (= (floor neg-half) (- (- k) 1))
+         (= (round half) k)
+         (= (round over-half) (+ k 2)))))
+(test-case "expt on integers and rationals with big results"
+  (and (= (numerator (expt 2 -100)) 1)
+       (= (denominator (expt 2 -100)) (expt 2 100))
+       (= (numerator (expt 2/3 50)) (expt 2 50))
+       (= (denominator (expt 2/3 50)) (expt 3 50))
+       (= (numerator (expt 2/3 -50)) (expt 3 50))
+       (= (denominator (expt 2/3 -50)) (expt 2 50))))
+(test-case "sign predicates on big rationals"
+  (let ((pos (/ 1 (expt 2 80)))
+        (neg (/ -1 (expt 2 80))))
+    (and (positive? pos) (not (negative? pos)) (not (zero? pos))
+         (negative? neg) (not (positive? neg)) (not (zero? neg))
+         (exact? (abs neg)) (= (abs neg) pos))))
+(test-case "exact and rationalize on extreme floats"
+  (let ((small (exact 1e-100))
+        (tiny (exact 1e-300)))
+    (and (exact? small)
+         (rational? small)
+         (= (inexact small) 1e-100)
+         (exact? tiny)
+         (rational? tiny)
+         (= (inexact tiny) 1e-300)
+         (= (rationalize (expt 2 80) 0) (expt 2 80))
+         (exact? (rationalize (+ (/ 1 (expt 2 80)) 1/3) (/ 1 (expt 2 70)))))))
+
 ;; --- Summary ---
 (newline)
 (display "--------------------") (newline)

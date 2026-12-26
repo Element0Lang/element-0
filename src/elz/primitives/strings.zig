@@ -442,7 +442,7 @@ pub fn number_to_string(interp: *interpreter.Interpreter, env: *core.Environment
     const num_val = args.items[0];
     if (!num_val.isNumeric()) return interp.fail(ElzError.InvalidArgument, "number->string: expected a number, got {s}", .{core.typeName(num_val)});
 
-    // With an explicit radix, convert integers to that base.
+    // With an explicit radix, convert integers and rationals to that base.
     if (args.items.len == 2) {
         const radix_val = args.items[1];
         const radix_num = try toI64(radix_val);
@@ -450,6 +450,13 @@ pub fn number_to_string(interp: *interpreter.Interpreter, env: *core.Environment
         const radix: u8 = @intCast(radix_num);
         if (num_val == .bigint) {
             const text = try @import("../bigint.zig").toString(env.allocator, num_val.bigint, radix);
+            return core.makeString(env.allocator, text);
+        }
+        if (num_val == .rational) {
+            const r = num_val.rational;
+            const n_text = try formatExactIntRadix(env.allocator, r.numerator, radix);
+            const d_text = try formatExactIntRadix(env.allocator, r.denominator, radix);
+            const text = std.fmt.allocPrint(env.allocator, "{s}/{s}", .{ n_text, d_text }) catch return ElzError.OutOfMemory;
             return core.makeString(env.allocator, text);
         }
         const n = try toI64(num_val);
@@ -488,10 +495,11 @@ pub fn string_to_number(interp: *interpreter.Interpreter, env: *core.Environment
             }
             const radix: u8 = @intCast(radix_num);
             if (std.mem.indexOfScalar(u8, str, '/')) |slash| {
-                const n = parser.parseIntegerStrict(str[0..slash], radix) orelse return Value{ .boolean = false };
-                const d = parser.parseIntegerStrict(str[slash + 1 ..], radix) orelse return Value{ .boolean = false };
-                if (d <= 0) return Value{ .boolean = false };
-                return normalizeRationalValue(n, d, env.allocator);
+                if (slash + 1 >= str.len or str[slash + 1] == '+' or str[slash + 1] == '-') return Value{ .boolean = false };
+                const n = (parser.parseInteger(str[0..slash], radix, env.allocator) catch return Value{ .boolean = false }) orelse return Value{ .boolean = false };
+                const d = (parser.parseInteger(str[slash + 1 ..], radix, env.allocator) catch return Value{ .boolean = false }) orelse return Value{ .boolean = false };
+                if (!@import("../bigint.zig").isPositive(d)) return Value{ .boolean = false };
+                return core.normalizeRationalBig(n, d, env.allocator) catch Value{ .boolean = false };
             }
             const v = parser.parseInteger(str, radix, env.allocator) catch return Value{ .boolean = false };
             return v orelse Value{ .boolean = false };
@@ -502,8 +510,11 @@ pub fn string_to_number(interp: *interpreter.Interpreter, env: *core.Environment
     return v orelse Value{ .boolean = false };
 }
 
-fn normalizeRationalValue(n: i64, d: i64, alloc: std.mem.Allocator) Value {
-    return @import("math.zig").normalizeRational(n, d, alloc) catch Value{ .boolean = false };
+fn formatExactIntRadix(alloc: std.mem.Allocator, v: Value, radix: u8) ElzError![]const u8 {
+    if (v == .bigint) return @import("../bigint.zig").toString(alloc, v.bigint, radix);
+    var buf: [128]u8 = undefined;
+    const len = std.fmt.printInt(&buf, v.exact_integer, radix, .lower, .{});
+    return alloc.dupe(u8, buf[0..len]) catch return ElzError.OutOfMemory;
 }
 
 /// `string_split` splits a string by a delimiter into a list of strings.
@@ -735,6 +746,7 @@ pub fn string_set_bang(interp: *interpreter.Interpreter, env: *core.Environment,
     if (args.items[0] != .string) return interp.fail(ElzError.InvalidArgument, "string-set!: expected a string, got {s}", .{core.typeName(args.items[0])});
     if (args.items[2] != .character) return interp.fail(ElzError.InvalidArgument, "string-set!: expected a character, got {s}", .{core.typeName(args.items[2])});
     const str = args.items[0].string;
+    if (str.immutable) return interp.failWith(ElzError.InvalidArgument, "string-set!: cannot mutate an immutable string");
     const s = str.bytes;
     const idx = try toIndex(args.items[1]);
     if (args.items[2].character > 0x10FFFF) return ElzError.InvalidArgument;
@@ -777,6 +789,7 @@ pub fn string_fill_bang(interp: *interpreter.Interpreter, env: *core.Environment
     if (args.items[0] != .string) return interp.fail(ElzError.InvalidArgument, "string-fill!: expected a string, got {s}", .{core.typeName(args.items[0])});
     if (args.items[1] != .character) return interp.fail(ElzError.InvalidArgument, "string-fill!: expected a character, got {s}", .{core.typeName(args.items[1])});
     const str = args.items[0].string;
+    if (str.immutable) return interp.failWith(ElzError.InvalidArgument, "string-fill!: cannot mutate an immutable string");
     const s = str.bytes;
     if (args.items[1].character > 0x10FFFF) return ElzError.InvalidArgument;
     const cp: u21 = @intCast(args.items[1].character);
@@ -786,6 +799,7 @@ pub fn string_fill_bang(interp: *interpreter.Interpreter, env: *core.Environment
     const start = @intFromPtr(slice.ptr) - @intFromPtr(s.ptr);
     const end = start + slice.len;
     const count = std.unicode.utf8CountCodepoints(slice) catch return ElzError.InvalidArgument;
+    if (count == 0) return Value.unspecified;
     // Rebuild: prefix, `count` copies of the fill character, suffix.
     const new_len = start + count * char_len + (s.len - end);
     const rebuilt = env.allocator.alloc(u8, new_len) catch return ElzError.OutOfMemory;

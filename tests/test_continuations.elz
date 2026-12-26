@@ -189,4 +189,116 @@
                     (lambda () (set! %dw-order (cons 'outer %dw-order))))))
     (equal? '(inner outer) (reverse %dw-order))))
 
+;; ============================================================================
+;; delimited continuation (shift/reset) with dynamic-wind tests
+;; ============================================================================
+
+(test-case "shift escaping dynamic-wind runs after before the handler"
+  (let ((log '()))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (let ((res (reset
+                   (dynamic-wind (lambda () (add 'before))
+                                 (lambda () (add 'body) (shift k (add 'handler) 'done))
+                                 (lambda () (add 'after))))))
+        (and (eq? res 'done)
+             (equal? (reverse log) '(before body after handler)))))))
+
+(test-case "shift invoking k once re-enters and exits dynamic-wind"
+  (let ((log '()))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (let ((res (reset
+                   (+ 1 (dynamic-wind (lambda () (add 'before))
+                                      (lambda () (add 'shift) (shift k (add 'handler) (k 41)))
+                                      (lambda () (add 'after)))))))
+        (and (= res 42)
+             (equal? (reverse log) '(before shift after handler before after)))))))
+
+(test-case "multi-shot shift continuation re-fires dynamic-wind inside handler and after reset"
+  (let ((log '())
+        (saved #f))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (let ((r1 (reset
+                  (+ 10 (dynamic-wind (lambda () (add 'in))
+                                      (lambda () (shift k (set! saved k) (+ (k 1) (k 2))))
+                                      (lambda () (add 'out)))))))
+        (let ((r2 (saved 3))
+              (r3 (saved 4)))
+          (and (= r1 23)
+               (= r2 13)
+               (= r3 14)
+               (equal? (reverse log) '(in out in out in out in out in out))))))))
+
+(test-case "nested dynamic-wind inside reset unwinds innermost-first and re-enters outermost-first"
+  (let ((log '()))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (let ((res (reset
+                   (dynamic-wind (lambda () (add 'in-1))
+                                 (lambda ()
+                                   (dynamic-wind (lambda () (add 'in-2))
+                                                 (lambda () (shift k (add 'h) (k 'ok)))
+                                                 (lambda () (add 'out-2))))
+                                 (lambda () (add 'out-1))))))
+        (and (eq? res 'ok)
+             (equal? (reverse log)
+                     '(in-1 in-2 out-2 out-1 h in-1 in-2 out-2 out-1)))))))
+
+(test-case "saved shift continuation called inside an outer dynamic-wind preserves outer winder"
+  (let ((log '())
+        (saved #f))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (reset
+        (dynamic-wind (lambda () (add 'seg-in))
+                      (lambda () (shift k (set! saved k) 'cap))
+                      (lambda () (add 'seg-out))))
+      (set! log '())
+      (dynamic-wind (lambda () (add 'outer-in))
+                    (lambda () (saved 'go))
+                    (lambda () (add 'outer-out)))
+      (equal? (reverse log) '(outer-in seg-in seg-out outer-out)))))
+
+(test-case "a second shift inside a reinstated continuation re-captures dynamic-wind"
+  (let ((log '()))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (let ((res (reset
+                   (dynamic-wind (lambda () (add 'in))
+                                 (lambda ()
+                                   (let ((x (shift k (add 'h1) (k 1))))
+                                     (+ x (shift k2 (add 'h2) (k2 2)))))
+                                 (lambda () (add 'out))))))
+        (and (= res 3)
+             (equal? (reverse log) '(in out h1 in out h2 in out)))))))
+
+(test-case "error in after thunk during shift unwinds outer winders"
+  (let ((log '()))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (try
+        (reset
+          (dynamic-wind (lambda () (add 'outer-in))
+                        (lambda ()
+                          (dynamic-wind (lambda () (add 'inner-in))
+                                        (lambda () (shift k (add 'handler)))
+                                        (lambda () (add 'inner-out) (error "after boom"))))
+                        (lambda () (add 'outer-out))))
+        (catch e (add 'caught)))
+      (equal? (reverse log) '(outer-in inner-in inner-out outer-out caught)))))
+
+(test-case "error in before thunk during reinstatement unwinds already-entered winders"
+  (let ((log '())
+        (saved #f)
+        (fail-second #f))
+    (let ((add (lambda (x) (set! log (cons x log)))))
+      (reset
+        (dynamic-wind (lambda () (add 'in-1))
+                      (lambda ()
+                        (dynamic-wind (lambda ()
+                                        (add 'in-2)
+                                        (if fail-second (error "before boom")))
+                                      (lambda () (shift k (set! saved k) 'cap))
+                                      (lambda () (add 'out-2))))
+                      (lambda () (add 'out-1))))
+      (set! log '())
+      (set! fail-second #t)
+      (try (saved 'go) (catch e (add 'caught)))
+      (equal? (reverse log) '(in-1 in-2 out-1 caught)))))
+
 (report-summary)
