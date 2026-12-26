@@ -64,6 +64,27 @@ test "closures macros records and continuations survive instruction collections"
     try testing.expectEqual(@as(i64, 7), (try eval(&interp, "(reset (+ 1 (shift k (k 6))))")).exact_integer);
 }
 
+test "delimited continuation winders survive collection inside thunks" {
+    var interp = try elz.Interpreter.init(.{ .heap_limit_bytes = 4 * 1024 * 1024 });
+    defer interp.deinit();
+    interp.gc_state.collect_every_instruction = true;
+    const result = try eval(
+        &interp,
+        "(let ((log '()) (saved #f)) " ++
+            "  (let ((add (lambda (x) (set! log (cons x log))))) " ++
+            "    (let ((r1 (reset (+ 1 " ++
+            "      (dynamic-wind " ++
+            "        (lambda () (force (delay (cons 1 2))) (add 'in)) " ++
+            "        (lambda () (shift k (set! saved k) (+ (k 10) (k 20)))) " ++
+            "        (lambda () (force (delay (cons 3 4))) (add 'out))))))) " ++
+            "      (let ((r2 (saved 30))) " ++
+            "        (list r1 r2 (length log))))))",
+    );
+    try testing.expectEqual(@as(i64, 32), result.pair.car.exact_integer);
+    try testing.expectEqual(@as(i64, 31), result.pair.cdr.pair.car.exact_integer);
+    try testing.expectEqual(@as(i64, 8), result.pair.cdr.pair.cdr.pair.car.exact_integer);
+}
+
 test "allocation stress stays within a fixed heap and OOM preserves roots" {
     var interp = try elz.Interpreter.init(.{ .heap_limit_bytes = 4 * 1024 * 1024 });
     defer interp.deinit();

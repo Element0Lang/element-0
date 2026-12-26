@@ -256,8 +256,9 @@ shared. After `k` resumes the segment, the closure and the resumed code see
 the same variable, and a value assigned in one invocation of `k` is visible
 in the next.
 
-`dynamic-wind` before and after thunks do not re-fire when a captured
-segment is reinstated.
+`shift` runs the `after` thunks of `dynamic-wind` frames inside the enclosing
+`reset` before calling the handler, and reinstating a delimited continuation
+runs their `before` thunks (with `after` running again on exit).
 
 ## Libraries and Modules
 
@@ -340,8 +341,6 @@ suite exercises.
 * A continuation does not survive the return of the native callback it was
   captured in, and `shift` does not capture across a native primitive such as
   `map`, as described above.
-* `dynamic-wind` before and after thunks do not re-fire when a delimited
-  (`shift`) segment is reinstated. Full continuations do wind and unwind.
 * A local variable that no closure captures reverts to its captured value
   when a continuation is re-entered, since the stack is copied. Variables
   that a closure captures, and globals, keep their latest values.

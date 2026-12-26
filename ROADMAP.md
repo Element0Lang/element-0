@@ -184,8 +184,8 @@ the capture point.
 * [x] Full `call/cc` (whole-run capture, multi-shot, winds and unwinds
   `dynamic-wind` frames on re-entry; `dynamic-wind` moved into `std.elz` so its
   body runs in the caller's VM run)
-* [ ] `dynamic-wind` integration with `shift` segments (before and after thunks
-  do not re-fire when a delimited segment is reinstated)
+* [x] `dynamic-wind` integration with `shift` segments (before and after thunks
+  run when a delimited segment is captured and reinstated)
 * [x] FFI boundary rule (prompts are per VM run, so a shift inside a nested
   native call raises instead of capturing across the boundary)
 * [x] Documentation of the continuation semantics and the native-frame rule (the

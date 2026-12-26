@@ -310,6 +310,19 @@ pub const VM = struct {
                     self.interp.runtime.cps.pending_value = v;
                     return ElzError.EscapeContinuationInvoked;
                 }
+                const caller_winders = self.interp.runtime.cps.winders;
+                if (cont.winders.len > 0) {
+                    var cont_root: gc.Root = .{};
+                    self.interp.protect(&cont_root, &cont);
+                    defer cont_root.deinit();
+                    var val_root: gc.Root = .{};
+                    self.interp.protect(&val_root, &v);
+                    defer val_root.deinit();
+                    var winders_root: gc.Root = .{};
+                    self.interp.protect(&winders_root, &caller_winders);
+                    defer winders_root.deinit();
+                    try enterSegmentWinders(self.interp, cont.winders, self.fuel);
+                }
                 const base = self.stack_top;
                 try self.ensureStack(base + cont.stack.len + 1);
                 try self.ensureFrames(self.frame_count + cont.frames.len);
@@ -317,6 +330,7 @@ pub const VM = struct {
                 self.prompts.append(self.interp.allocator, .{
                     .stack_base = base,
                     .boundary_frames = self.frame_count,
+                    .winders = caller_winders,
                 }) catch return ElzError.OutOfMemory;
                 @memcpy(self.stack[base .. base + cont.stack.len], cont.stack);
                 self.stack_top = base + cont.stack.len;
@@ -695,6 +709,7 @@ pub const VM = struct {
                     try self.prompts.append(self.interp.allocator, .{
                         .stack_base = self.stack_top,
                         .boundary_frames = self.frame_count,
+                        .winders = self.interp.runtime.cps.winders,
                     });
                     try self.push(thunk);
                     try self.callValue(thunk, 0, false);
@@ -707,6 +722,16 @@ pub const VM = struct {
                     }
                     const p = self.prompts.items[self.prompts.items.len - 1];
                     const alloc = self.interp.allocator;
+                    const target_winders = commonWinder(self.interp.runtime.cps.winders, p.winders);
+                    var captured_winders: std.ArrayListUnmanaged(core.Continuation.SavedWinder) = .empty;
+                    {
+                        var cur_w = self.interp.runtime.cps.winders;
+                        while (cur_w != target_winders) : (cur_w = cur_w.?.next) {
+                            const w = cur_w.?;
+                            captured_winders.append(alloc, .{ .before = w.before, .after = w.after }) catch return ElzError.OutOfMemory;
+                        }
+                        std.mem.reverse(core.Continuation.SavedWinder, captured_winders.items);
+                    }
                     // Remember which upvalues are open into the captured region,
                     // then close them so closures keep working while the
                     // segment is not on the stack. Reinstating re-opens them.
@@ -733,10 +758,23 @@ pub const VM = struct {
                         .stack = seg_stack,
                         .frames = seg_frames,
                         .upvals = captured.toOwnedSlice(alloc) catch return ElzError.OutOfMemory,
+                        .winders = captured_winders.toOwnedSlice(alloc) catch return ElzError.OutOfMemory,
                     };
                     // Unwind to the prompt; the prompt stays for the handler body.
                     self.stack_top = p.stack_base;
                     self.frame_count = p.boundary_frames;
+                    if (self.interp.runtime.cps.winders != target_winders) {
+                        var handler_root: gc.Root = .{};
+                        self.interp.protect(&handler_root, &handler);
+                        defer handler_root.deinit();
+                        var cont_root: gc.Root = .{};
+                        self.interp.protect(&cont_root, &cont);
+                        defer cont_root.deinit();
+                        var target_root: gc.Root = .{};
+                        self.interp.protect(&target_root, &target_winders);
+                        defer target_root.deinit();
+                        try leaveWinders(self.interp, target_winders, self.fuel);
+                    }
                     try self.push(handler);
                     try self.push(Value{ .continuation = cont });
                     try self.callValue(handler, 1, false);
@@ -1104,6 +1142,36 @@ fn commonWinder(a: ?*core.Winder, b: ?*core.Winder) ?*core.Winder {
     return x;
 }
 
+/// Pops dynamic-wind frames until `target` is innermost, running each `after`
+/// thunk in the dynamic environment just outside its own frame.
+fn leaveWinders(interp: *@import("interpreter.zig").Interpreter, target: ?*core.Winder, fuel: ?*u64) ElzError!void {
+    var no_args = core.ValueList.init(interp.allocator);
+    defer no_args.deinit();
+    while (interp.runtime.cps.winders != target) {
+        const w = interp.runtime.cps.winders.?;
+        interp.runtime.cps.winders = w.next;
+        _ = try callProc(interp, w.after, no_args, fuel);
+    }
+}
+
+/// Enters a delimited continuation's saved dynamic-wind frames outermost first.
+/// Each frame is allocated fresh and linked onto the caller's chain so
+/// multi-shot invocations stay independent.
+fn enterSegmentWinders(interp: *@import("interpreter.zig").Interpreter, saved: []const core.Continuation.SavedWinder, fuel: ?*u64) ElzError!void {
+    var no_args = core.ValueList.init(interp.allocator);
+    defer no_args.deinit();
+    for (saved) |sw| {
+        _ = try callProc(interp, sw.before, no_args, fuel);
+        const w = interp.allocator.create(core.Winder) catch return ElzError.OutOfMemory;
+        w.* = .{
+            .before = sw.before,
+            .after = sw.after,
+            .next = interp.runtime.cps.winders,
+        };
+        interp.runtime.cps.winders = w;
+    }
+}
+
 /// Moves the dynamic-wind state from the current chain to `target`: the
 /// `after` thunks of frames being left run innermost first, then the `before`
 /// thunks of frames being entered run outermost first, each in the dynamic
@@ -1112,11 +1180,7 @@ fn rewind(interp: *@import("interpreter.zig").Interpreter, target: ?*core.Winder
     const common = commonWinder(interp.runtime.cps.winders, target);
     var no_args = core.ValueList.init(interp.allocator);
     defer no_args.deinit();
-    while (interp.runtime.cps.winders != common) {
-        const w = interp.runtime.cps.winders.?;
-        interp.runtime.cps.winders = w.next;
-        _ = try callProc(interp, w.after, no_args, null);
-    }
+    try leaveWinders(interp, common, null);
     var entering: std.ArrayListUnmanaged(*core.Winder) = .empty;
     defer entering.deinit(interp.allocator);
     var cur = target;

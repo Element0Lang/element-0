@@ -228,10 +228,12 @@ pub const Escape = struct {
 };
 
 /// An active `reset` prompt: the stack height where the reset expression's
-/// value belongs and the frame count at the prompt.
+/// value belongs, the frame count at the prompt, and the dynamic-wind chain
+/// in effect when the prompt was installed.
 pub const Prompt = struct {
     stack_base: usize,
     boundary_frames: usize,
+    winders: ?*Winder = null,
 };
 
 /// A captured continuation. `shift` captures the value-stack and frame
@@ -247,6 +249,10 @@ pub const Continuation = struct {
     /// Reinstating re-opens them onto the new copy, so closures created inside
     /// the region and the resumed frames share one location.
     upvals: []CapturedUpvalue = &.{},
+    /// Dynamic-wind thunks captured inside a `shift` segment, stored
+    /// outermost first so reinstatement can push fresh winder nodes onto the
+    /// caller's chain.
+    winders: []SavedWinder = &.{},
     /// Present for a full continuation.
     full: ?Full = null,
 
@@ -254,6 +260,11 @@ pub const Continuation = struct {
         upvalue: *Upvalue,
         /// Stack slot relative to the captured region's base.
         offset: usize,
+    };
+
+    pub const SavedWinder = struct {
+        before: Value,
+        after: Value,
     };
 
     pub const Full = struct {
