@@ -36,6 +36,4 @@ Elz is its implementation, a bytecode compiler and stack-based virtual machine w
 - [Examples](examples.md): the example scripts and Zig programs in the repository.
 - [Zig API Reference](zig-api/index.html): generated documentation of the Zig source.
 
-!!! note
-    Element 0 is in early development. Bugs and breaking changes are expected. Please report problems on the
-    [issue tracker](https://github.com/Element0Lang/element-0/issues).
+Report bugs or request features on the [issue tracker](https://github.com/Element0Lang/element-0/issues).

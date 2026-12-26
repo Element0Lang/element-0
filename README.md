@@ -32,12 +32,7 @@ The implementation is named Elz (pronounced "el-zee") and can be easily integrat
 * Easy to extend with Zig functions via the use of FFI or directly writing Element 0 code
 * A good tradeoff between performance and simplicity
 
-See the [ROADMAP.md](ROADMAP.md) for the list of implemented and planned features. The language follows R7RS-small;
-the vendored conformance suite (`make test-conformance`) shows the current coverage.
-
-> [!IMPORTANT]
-> This project is in early development, so bugs and breaking changes are expected.
-> Please use the [issue page](https://github.com/Element0Lang/element-0/issues) to report bugs or request features.
+See [ROADMAP.md](ROADMAP.md) for the list of implemented features.
 
 ---
 

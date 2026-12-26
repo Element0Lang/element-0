@@ -210,8 +210,7 @@ the capture point.
   branch in `.github/workflows/benches.yml`).
 * [x] WebAssembly: the library and examples build for `wasm32-wasi`, with an
   interpreter-owned precise collector and heap teardown.
-* [x] A precise garbage collector in Zig with a bounded heap on native and WASI
-  targets. Boehm is no longer a dependency.
+* [x] A precise garbage collector in Zig with a bounded heap on native, WASI, and freestanding targets. Boehm is no longer a dependency.
     * [x] Standalone fixed heap with typed allocation, explicit roots, manual
       mark-and-sweep collection, and a buffer allocator. See
       [Garbage Collection](docs/garbage-collector.md).
